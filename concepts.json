@@ -34,6 +34,21 @@
         "nb": true
       },
       "notebook": "inference_metrics.ipynb"
+    },
+    {
+      "id": "03",
+      "title": "Quantisation for Inference",
+      "folder": "03-quantization-for-inference",
+      "bullets": [
+        "W4A16 cuts bytes (a latency play at small batch); W8A8 cuts bytes and FLOPs (a throughput play) — the crossover is a batch size you can compute.",
+        "Granularity sets accuracy: b_eff = b + (b_s+b_z)/g. FP8 compute needs Ada+, so on A100/A10 an FP8 checkpoint silently runs as W8A16."
+      ],
+      "outputs": {
+        "page": true,
+        "md": true,
+        "nb": true
+      },
+      "notebook": "quantization.ipynb"
     }
   ]
 }

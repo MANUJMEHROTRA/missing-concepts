@@ -1,0 +1,1195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quantisation for Inference — DL / LLM Interview Revision</title>
+<meta name="description" content="INT8, FP8, INT4 and FP4 for LLM inference: the affine map, granularity and effective bits, activation outliers and SmoothQuant, GPTQ vs AWQ, W4A16 vs W8A8, which GPUs support what, and when each scheme wins.">
+<link rel="stylesheet" href="../assets/docs.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" integrity="sha384-nB0miv6/jRmo5UMMR1wu3Gz6NLsoTkbqJghGIsx//Rlm+ZU03BU6SQNC66uf4l5+" crossorigin="anonymous">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css" media="(prefers-color-scheme: light)">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css" media="(prefers-color-scheme: dark)">
+</head>
+<body data-root=".." data-concept="03-quantization-for-inference">
+
+<header class="site-header">
+  <button id="navToggle" type="button" aria-label="Toggle concept navigation">☰</button>
+  <a class="home" href="../">← Home</a>
+  <span class="spacer"></span>
+  <nav class="hlinks">
+    <a href="README.md">Notes (md)</a>
+    <a href="quantization.ipynb">Notebook</a>
+    <a href="https://colab.research.google.com/github/manujmehrotra/missing-concepts/blob/main/03-quantization-for-inference/quantization.ipynb" target="_blank" rel="noopener">Colab ↗</a>
+  </nav>
+</header>
+
+<div class="shell">
+  <aside class="sidebar">
+    <p class="sidebar-title">Concepts</p>
+    <nav id="conceptNav"></nav>
+  </aside>
+
+  <main>
+    <h1>Quantisation for Inference</h1>
+    <p class="lede">Fewer bits per weight buys two different things — <em>capacity</em> and <em>bandwidth</em> — and only one scheme also buys <em>FLOPs</em>. Which one you want is decided entirely by batch size.</p>
+
+    <!-- ========== 1 ========== -->
+    <h2 id="tldr">1 · TL;DR</h2>
+    <ul>
+      <li><strong>Decode is memory-bound, so weight-only INT4 (W4A16) is a ~3.5× win — at small batch.</strong> Prefill is compute-bound, where W4A16 buys <em>nothing</em>: the GEMM still runs in 16-bit. To cut FLOPs you need <strong>W8A8</strong> (FP8 or INT8), where the tensor cores themselves run at 8 bits.</li>
+      <li>Accuracy is decided by <strong>what shares a scale</strong>. Weights are static, so per-channel or per-group-of-128 scales are cheap and 4-bit weights lose almost nothing. Activations are produced at run time and have <strong>persistent outlier channels</strong> tens of times the median — which is why W8A8 needs SmoothQuant and W4A16 does not.</li>
+      <li>GPTQ and AWQ make the <em>weights</em> deliberately worse to make the <em>layer output</em> better. Measured on a real Qwen2.5 projection, GPTQ's weight error is 1.16× worse than round-to-nearest while its held-out output error is 1.8× <em>better</em>. Any method that minimises <span class="katex-inline">\(\lVert W-\hat W\rVert\)</span> instead of <span class="katex-inline">\(\lVert XW^\top-X\hat W^\top\rVert\)</span> is solving the wrong problem.</li>
+      <li><strong>Measure GPTQ out of sample or you will believe a fantasy.</strong> Scored on its own calibration activations GPTQ+<code>act_order</code> looks <strong>48× better</strong> than round-to-nearest; on held-out activations it is <strong>2.1×</strong> better — statistically tied with AWQ, which cost a fraction as much to produce. Most of GPTQ's apparent edge is fitting the calibration set, which is why calibration choice matters and why published GPTQ-vs-AWQ scores land so close.</li>
+      <li><strong>On A100 and A10 there is no FP8 compute</strong> — they are Ampere. An FP8 checkpoint still loads, but vLLM silently runs it as W8A16: you keep the memory saving and lose the speedup. FP8 W8A8 needs Ada, Hopper or Blackwell.</li>
+    </ul>
+
+    <!-- ========== 2 ========== -->
+    <h2 id="motivation">2 · Motivation — what led to this</h2>
+
+    <p>Llama-3.1-70B in bf16 is <strong>141 GB of weights</strong>. That is not a tuning problem, it is an arithmetic one: an 80 GB A100 cannot hold it at all, so you need two GPUs to <em>fit</em> and four to have room for a KV cache. And because decode at batch 1 must stream every weight byte from HBM for <em>each</em> token, those 141 GB set a hard floor on inter-token latency:</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Llama-3.1-70B weights</th><th class="num">Size</th><th class="num">GPUs to fit (80 GB)</th><th class="num">A100 ITL floor</th><th class="num">tok/s ceiling</th></tr></thead>
+        <tbody>
+          <tr><td>bf16</td><td class="num">141.1 GB</td><td class="num">2</td><td class="num">69.2 ms</td><td class="num">14.5</td></tr>
+          <tr><td>INT8 / FP8 W8A8</td><td class="num">72.7 GB</td><td class="num">1</td><td class="num">35.6 ms</td><td class="num">28.1</td></tr>
+          <tr><td>INT4 W4A16 g128</td><td class="num">39.8 GB</td><td class="num">1</td><td class="num">19.5 ms</td><td class="num">51.3</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="chart-cap">ITL floor <span class="katex-inline">\(=\) weight bytes \(/\) 2039 GB/s</span>, the single-GPU batch-1 limit with the whole model resident. Concept 02 derives this floor; quantisation is the one lever that moves the numerator.</p>
+
+    <p>So quantisation is two levers at once — <strong>it changes what fits, and it changes the latency floor</strong>. That is why it is almost always the first thing applied in production, before kernel work or parallelism tuning.</p>
+
+    <p class="note"><strong>The small-model trap.</strong> The compression you get is <em>not</em> 16/4 = 4×. Quantisers touch the linear layers inside the decoder blocks and leave embeddings, the LM head and norms in 16-bit. For Llama-3.1-70B the linears are 97.0% of the parameters, so INT4 gives 3.55×. For Qwen2.5-1.5B they are only 84.9% — the 152k-row embedding table is 15.1% of the model — so the same scheme gives just <strong>2.69×</strong>. Quantisation gets <em>better</em> as models get bigger.</p>
+
+    <!-- ========== 3 ========== -->
+    <h2 id="mechanism">3 · How it solves it</h2>
+
+    <h3 id="affine">The affine map</h3>
+    <p>Every integer scheme in production is the same two-parameter map. Pick a scale <span class="katex-inline">\(s\)</span> and a zero point <span class="katex-inline">\(z\)</span>, store a small integer, reconstruct a float:</p>
+
+    <div class="katex-display">$$q=\operatorname{clamp}\!\Big(\Big\lfloor \tfrac{w}{s}\Big\rceil + z,\;0,\;2^b-1\Big),\qquad \hat w=(q-z)\,s$$</div>
+
+    <p><strong>Asymmetric</strong> (the GPTQ/AWQ default) fits the grid to the actual range, <strong>symmetric</strong> drops <span class="katex-inline">\(z\)</span> so the dequantisation is one multiply:</p>
+
+    <div class="katex-display">$$\text{asym:}\; s=\frac{\max w-\min w}{2^b-1},\; z=\Big\lfloor\frac{-\min w}{s}\Big\rceil \qquad\qquad \text{sym:}\; s=\frac{\max|w|}{2^{b-1}-1},\; z=0$$</div>
+
+    <p>The entire difficulty of quantisation is in one consequence of this formula: <strong><span class="katex-inline">\(s\)</span> is set by the largest magnitude in whatever group shares it</strong>. One big value spends the whole grid, and every other value in the group pays.</p>
+
+    <figure>
+      <div class="svg-wrap">
+        <svg viewBox="0 0 700 300" role="img" aria-labelledby="figGrid">
+          <title id="figGrid">A single outlier weight stretches the quantisation grid so that the bulk of the distribution collapses onto two levels; per-group scales confine the damage.</title>
+          <text x="0" y="13" font-size="11.5" font-weight="700" fill="var(--text-primary)" font-family="system-ui">One outlier spends the whole 4-bit grid</text>
+
+          <g font-family="system-ui" font-size="10.5">
+            <!-- row 1: per tensor -->
+            <text x="0" y="46" font-size="11" font-weight="600" fill="var(--text-primary)">per-tensor scale, 16 levels across the full range</text>
+            <line x1="0" y1="78" x2="640" y2="78" stroke="var(--border)" stroke-width="1"/>
+            <!-- ticks spread far apart -->
+            <g stroke="var(--critical)" stroke-width="1">
+              <line x1="30" y1="71" x2="30" y2="85"/><line x1="70.7" y1="71" x2="70.7" y2="85"/>
+              <line x1="111.3" y1="71" x2="111.3" y2="85"/><line x1="152" y1="71" x2="152" y2="85"/>
+              <line x1="192.7" y1="71" x2="192.7" y2="85"/><line x1="233.3" y1="71" x2="233.3" y2="85"/>
+              <line x1="274" y1="71" x2="274" y2="85"/><line x1="314.7" y1="71" x2="314.7" y2="85"/>
+              <line x1="355.3" y1="71" x2="355.3" y2="85"/><line x1="396" y1="71" x2="396" y2="85"/>
+              <line x1="436.7" y1="71" x2="436.7" y2="85"/><line x1="477.3" y1="71" x2="477.3" y2="85"/>
+              <line x1="518" y1="71" x2="518" y2="85"/><line x1="558.7" y1="71" x2="558.7" y2="85"/>
+              <line x1="599.3" y1="71" x2="599.3" y2="85"/><line x1="640" y1="71" x2="640" y2="85"/>
+            </g>
+            <!-- the bulk of weights, a narrow hump near the left -->
+            <path d="M30 70 Q 44 36 58 70 Z" fill="var(--series-1)" opacity="0.75"/>
+            <path d="M22 70 Q 44 22 66 70 Z" fill="var(--series-1)" opacity="0.35"/>
+            <!-- anchored at the left edge: centring on the hump (x=44) pushed
+                 "99.9%" off the viewBox and clipped the first character. -->
+            <text x="0" y="100" fill="var(--series-1)" font-weight="600">99.9% of weights</text>
+            <text x="0" y="113" fill="var(--text-secondary)">live here</text>
+            <!-- the outlier -->
+            <circle cx="630" cy="70" r="4.5" fill="var(--critical)"/>
+            <text x="630" y="100" text-anchor="middle" fill="var(--critical)" font-weight="600">1 outlier</text>
+            <text x="630" y="113" text-anchor="middle" fill="var(--text-secondary)">sets s</text>
+            <text x="150" y="100" fill="var(--text-secondary)">⟵ grid step is enormous: the hump lands on 2 levels</text>
+          </g>
+
+          <!-- row 2: per group -->
+          <g font-family="system-ui" font-size="10.5">
+            <text x="0" y="168" font-size="11" font-weight="600" fill="var(--text-primary)">per-group scale (g = 128), 16 levels per group — only the outlier's group degrades</text>
+
+            <!-- group A: narrow range, fine grid -->
+            <line x1="0" y1="206" x2="300" y2="206" stroke="var(--border)"/>
+            <g stroke="var(--good)" stroke-width="1">
+              <line x1="0" y1="200" x2="0" y2="212"/><line x1="20" y1="200" x2="20" y2="212"/>
+              <line x1="40" y1="200" x2="40" y2="212"/><line x1="60" y1="200" x2="60" y2="212"/>
+              <line x1="80" y1="200" x2="80" y2="212"/><line x1="100" y1="200" x2="100" y2="212"/>
+              <line x1="120" y1="200" x2="120" y2="212"/><line x1="140" y1="200" x2="140" y2="212"/>
+              <line x1="160" y1="200" x2="160" y2="212"/><line x1="180" y1="200" x2="180" y2="212"/>
+              <line x1="200" y1="200" x2="200" y2="212"/><line x1="220" y1="200" x2="220" y2="212"/>
+              <line x1="240" y1="200" x2="240" y2="212"/><line x1="260" y1="200" x2="260" y2="212"/>
+              <line x1="280" y1="200" x2="280" y2="212"/><line x1="300" y1="200" x2="300" y2="212"/>
+            </g>
+            <path d="M90 198 Q 150 140 210 198 Z" fill="var(--series-1)" opacity="0.65"/>
+            <text x="150" y="232" text-anchor="middle" fill="var(--good)" font-weight="600">groups 1…k</text>
+            <text x="150" y="245" text-anchor="middle" fill="var(--text-secondary)">own scale, fine grid</text>
+
+            <!-- group B: contains outlier -->
+            <line x1="360" y1="206" x2="660" y2="206" stroke="var(--border)"/>
+            <g stroke="var(--critical)" stroke-width="1">
+              <line x1="360" y1="200" x2="360" y2="212"/><line x1="380" y1="200" x2="380" y2="212"/>
+              <line x1="400" y1="200" x2="400" y2="212"/><line x1="420" y1="200" x2="420" y2="212"/>
+              <line x1="440" y1="200" x2="440" y2="212"/><line x1="460" y1="200" x2="460" y2="212"/>
+              <line x1="480" y1="200" x2="480" y2="212"/><line x1="500" y1="200" x2="500" y2="212"/>
+              <line x1="520" y1="200" x2="520" y2="212"/><line x1="540" y1="200" x2="540" y2="212"/>
+              <line x1="560" y1="200" x2="560" y2="212"/><line x1="580" y1="200" x2="580" y2="212"/>
+              <line x1="600" y1="200" x2="600" y2="212"/><line x1="620" y1="200" x2="620" y2="212"/>
+              <line x1="640" y1="200" x2="640" y2="212"/><line x1="660" y1="200" x2="660" y2="212"/>
+            </g>
+            <path d="M366 198 Q 378 176 390 198 Z" fill="var(--series-1)" opacity="0.65"/>
+            <circle cx="652" cy="198" r="4.5" fill="var(--critical)"/>
+            <text x="510" y="232" text-anchor="middle" fill="var(--critical)" font-weight="600">the outlier's group</text>
+            <text x="510" y="245" text-anchor="middle" fill="var(--text-secondary)">still coarse — but it is 1 group in k, not the whole tensor</text>
+          </g>
+
+          <text x="0" y="282" font-size="10.5" font-family="system-ui" fill="var(--text-secondary)">Measured on random weights with a single 150σ value: per-tensor INT4 MSE is <tspan font-weight="700" fill="var(--text-primary)">6.7×</tspan> the g128 MSE. Cost of g128: +0.156 bit/weight.</text>
+        </svg>
+      </div>
+      <figcaption>Fig 1 — Granularity is not a detail. It is the whole accuracy story.</figcaption>
+    </figure>
+
+    <h3 id="granularity">Granularity and effective bits</h3>
+    <p>Every group needs its own scale (and zero point) stored alongside the weights, so the real cost per weight is</p>
+    <div class="katex-display">$$b_{\text{eff}} = b + \frac{b_{\text{scale}} + b_{\text{zero}}}{g}$$</div>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Granularity</th><th class="num">Scales per<br>[N,K] tensor</th><th class="num">b<sub>eff</sub> at 4 bit</th><th>Used by</th></tr></thead>
+        <tbody>
+          <tr><td>Per-tensor</td><td class="num">1</td><td class="num">4.00</td><td>Nothing serious for 4-bit weights; fine for FP8 activations</td></tr>
+          <tr><td>Per-output-channel (row)</td><td class="num">N</td><td class="num">4.00</td><td>INT8/FP8 weights — the standard</td></tr>
+          <tr><td>Per-group, g = 128</td><td class="num">N·K/128</td><td class="num">4.156</td><td>GPTQ, AWQ — the 4-bit default</td></tr>
+          <tr><td>Per-group, g = 32</td><td class="num">N·K/32</td><td class="num">4.625</td><td>Hard models; +0.5 bit for a little accuracy</td></tr>
+          <tr><td>MXFP4 block = 32, E8M0 scale</td><td class="num">N·K/32</td><td class="num">4.25</td><td>OCP microscaling; Blackwell, GPT-OSS</td></tr>
+          <tr><td>NVFP4 block = 16, E4M3 scale</td><td class="num">N·K/16</td><td class="num">4.50</td><td>NVIDIA Blackwell</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="chart-cap">The FP4 formats are block floating point: a 4-bit E2M1 element (1 sign, 2 exponent, 1 mantissa) plus one 8-bit scale per block. NVFP4's finer 16-element block and <em>floating-point</em> E4M3 scale beat MXFP4's power-of-two E8M0 scale on accuracy, at 0.25 bit more.</p>
+
+    <h3 id="activations">Why activations are the hard part</h3>
+    <p>Weights are static: you can afford any granularity you like, computed once, offline. Activations are produced at run time, one token at a time — so a per-channel activation scale would have to be known <em>before</em> you compute the activation. And transformer activations are badly behaved: a handful of hidden channels carry magnitudes far above the median, consistently, across all tokens.</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Measured per-input-channel max|x|, real Qwen2.5-1.5B, 512 tokens</th><th class="num">Peak</th><th class="num">Median</th><th class="num">Peak ÷ median</th><th class="num">Channels &gt; 8× median</th></tr></thead>
+        <tbody>
+          <tr><td><code>layers.0.self_attn.q_proj</code></td><td class="num">35.7</td><td class="num">0.81</td><td class="num">44.2×</td><td class="num">3 / 1536</td></tr>
+          <tr><td><code>layers.14.self_attn.q_proj</code></td><td class="num">32.4</td><td class="num">1.66</td><td class="num">19.4×</td><td class="num">5 / 1536</td></tr>
+          <tr><td><code>layers.27.mlp.down_proj</code></td><td class="num">78.9</td><td class="num">1.12</td><td class="num">70.6×</td><td class="num">434 / 8960</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="chart-cap">Not a long tail — a <em>fixed set of channels</em>, in the same positions for every token, getting worse with depth. A per-tensor INT8 scale fitted to layer 27's peak is <span class="katex-inline">\(78.9/127=0.62\)</span>, so the median channel — magnitude 1.12 — gets <strong>under 2 of the 127 positive levels</strong>. That is the whole reason W8A8 needs help and W4A16 does not.</p>
+
+    <p>SmoothQuant's trick is that you can <strong>move that range into the weights for free</strong>, because a diagonal rescale cancels:</p>
+    <div class="katex-display">$$XW^\top = \big(X\,\mathrm{diag}(s)^{-1}\big)\big(W\,\mathrm{diag}(s)\big)^{\!\top},\qquad s_j=\frac{\max|X_j|^{\alpha}}{\max|W_j|^{1-\alpha}}$$</div>
+
+    <figure>
+      <div class="svg-wrap">
+        <svg viewBox="0 0 700 262" role="img" aria-labelledby="figSmooth">
+          <title id="figSmooth">SmoothQuant divides activations by a per-channel factor and multiplies weights by the same factor, moving dynamic range from the hard-to-quantise activations into the easy-to-quantise weights.</title>
+          <text x="0" y="13" font-size="11.5" font-weight="700" fill="var(--text-primary)" font-family="system-ui">SmoothQuant: migrate the range, not the maths</text>
+
+          <g font-family="system-ui" font-size="10">
+            <!-- BEFORE -->
+            <text x="0" y="40" font-size="10.5" font-weight="600" fill="var(--text-secondary)">BEFORE</text>
+
+            <text x="0" y="60" fill="var(--text-primary)" font-weight="600">X  (activations)</text>
+            <rect x="0" y="66" width="200" height="54" fill="none" stroke="var(--border)"/>
+            <!-- flat bars with 2 spikes -->
+            <g fill="var(--series-1)" opacity="0.8">
+              <rect x="6" y="110" width="7" height="10"/><rect x="18" y="112" width="7" height="8"/>
+              <rect x="30" y="108" width="7" height="12"/><rect x="42" y="72" width="7" height="48"/>
+              <rect x="54" y="111" width="7" height="9"/><rect x="66" y="109" width="7" height="11"/>
+              <rect x="78" y="113" width="7" height="7"/><rect x="90" y="110" width="7" height="10"/>
+              <rect x="102" y="107" width="7" height="13"/><rect x="114" y="70" width="7" height="50"/>
+              <rect x="126" y="112" width="7" height="8"/><rect x="138" y="110" width="7" height="10"/>
+              <rect x="150" y="109" width="7" height="11"/><rect x="162" y="111" width="7" height="9"/>
+              <rect x="174" y="108" width="7" height="12"/><rect x="186" y="112" width="7" height="8"/>
+            </g>
+            <rect x="42" y="72" width="7" height="48" fill="var(--critical)"/>
+            <rect x="114" y="70" width="7" height="50" fill="var(--critical)"/>
+            <!-- left-anchored: centring on the box pushed this off the viewBox -->
+            <text x="0" y="134" fill="var(--critical)" font-weight="600">outlier channels — per-tensor INT8 fails</text>
+
+            <text x="250" y="60" fill="var(--text-primary)" font-weight="600">W  (weights)</text>
+            <rect x="250" y="66" width="140" height="54" fill="none" stroke="var(--border)"/>
+            <g fill="var(--series-2)" opacity="0.8">
+              <rect x="256" y="96" width="7" height="24"/><rect x="268" y="94" width="7" height="26"/>
+              <rect x="280" y="98" width="7" height="22"/><rect x="292" y="95" width="7" height="25"/>
+              <rect x="304" y="97" width="7" height="23"/><rect x="316" y="93" width="7" height="27"/>
+              <rect x="328" y="96" width="7" height="24"/><rect x="340" y="98" width="7" height="22"/>
+              <rect x="352" y="94" width="7" height="26"/><rect x="364" y="97" width="7" height="23"/>
+              <rect x="376" y="95" width="7" height="25"/>
+            </g>
+            <text x="320" y="134" text-anchor="middle" fill="var(--good)" font-weight="600">flat — easy at any precision</text>
+
+            <!-- arrow -->
+            <path d="M420 93 L 452 93" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#ahS)"/>
+            <text x="436" y="86" text-anchor="middle" fill="var(--accent)" font-weight="700">÷s , ×s</text>
+
+            <!-- AFTER -->
+            <text x="470" y="40" font-size="10.5" font-weight="600" fill="var(--text-secondary)">AFTER</text>
+            <text x="470" y="60" fill="var(--text-primary)" font-weight="600">X/s</text>
+            <rect x="470" y="66" width="100" height="54" fill="none" stroke="var(--border)"/>
+            <g fill="var(--series-1)" opacity="0.8">
+              <rect x="475" y="104" width="6" height="16"/><rect x="485" y="106" width="6" height="14"/>
+              <rect x="495" y="102" width="6" height="18"/><rect x="505" y="99" width="6" height="21"/>
+              <rect x="515" y="105" width="6" height="15"/><rect x="525" y="103" width="6" height="17"/>
+              <rect x="535" y="107" width="6" height="13"/><rect x="545" y="104" width="6" height="16"/>
+              <rect x="555" y="100" width="6" height="20"/>
+            </g>
+            <text x="520" y="134" text-anchor="middle" fill="var(--good)" font-weight="600">now flat</text>
+            <text x="520" y="147" text-anchor="middle" fill="var(--text-secondary)">INT8 viable</text>
+
+            <text x="596" y="60" fill="var(--text-primary)" font-weight="600">W·s</text>
+            <rect x="596" y="66" width="100" height="54" fill="none" stroke="var(--border)"/>
+            <g fill="var(--series-2)" opacity="0.8">
+              <rect x="601" y="90" width="6" height="30"/><rect x="611" y="86" width="6" height="34"/>
+              <rect x="621" y="94" width="6" height="26"/><rect x="631" y="81" width="6" height="39"/>
+              <rect x="641" y="92" width="6" height="28"/><rect x="651" y="88" width="6" height="32"/>
+              <rect x="661" y="83" width="6" height="37"/><rect x="671" y="95" width="6" height="25"/>
+              <rect x="681" y="90" width="6" height="30"/>
+            </g>
+            <!-- kept short: the full sentence overran the viewBox and collided
+                 with the "now flat" label. It lives in the body text below. -->
+            <text x="646" y="134" text-anchor="middle" fill="var(--warning)" font-weight="600">rougher</text>
+            <text x="646" y="147" text-anchor="middle" fill="var(--text-secondary)">per-channel absorbs it</text>
+          </g>
+
+          <defs>
+            <marker id="ahS" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent)"/>
+            </marker>
+          </defs>
+
+          <text x="0" y="168" font-size="10.5" font-family="system-ui" fill="var(--text-secondary)">α decides <tspan font-weight="700" fill="var(--text-primary)">which side absorbs the range</tspan>: α→1 gives s = max|X|, flattening the activations and loading it all onto W. Note α = 0 is</text>
+          <text x="0" y="183" font-size="10.5" font-family="system-ui" fill="var(--text-secondary)"><tspan font-weight="700" fill="var(--text-primary)">not</tspan> "no smoothing" — it gives s = 1/max|W|, a real (and here harmful) transform. The identity is s = 1. Useful α is 0.5–0.9.</text>
+          <text x="0" y="203" font-size="10.5" font-family="system-ui" fill="var(--text-secondary)">The product <tspan font-family="var(--mono)" fill="var(--text-primary)">X @ W.T</tspan> is <tspan font-weight="700" fill="var(--text-primary)">bit-exact</tspan> before quantisation — the notebook asserts this with <tspan font-family="var(--mono)" fill="var(--text-primary)">torch.allclose</tspan>.</text>
+          <text x="0" y="224" font-size="10.5" font-family="system-ui" fill="var(--text-secondary)">In practice <tspan font-weight="700" fill="var(--text-primary)">s is folded into the preceding LayerNorm's weight</tspan>, so the division costs nothing at run time. That is also why</text>
+          <text x="0" y="239" font-size="10.5" font-family="system-ui" fill="var(--text-secondary)">SmoothQuant mappings are per-architecture: the library has to know which norm feeds which projection.</text>
+        </svg>
+      </div>
+      <figcaption>Fig 2 — SmoothQuant moves dynamic range from activations (no per-channel scale possible) into weights (per-channel scale free).</figcaption>
+    </figure>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Relative output error, real <code>layers.27.mlp.down_proj</code>, INT8</th><th class="num">Error</th><th class="num">× the W8A16 error</th></tr></thead>
+        <tbody>
+          <tr><td>INT8 weights only (W8A16)</td><td class="num">0.0086</td><td class="num">1.0×</td></tr>
+          <tr><td>W8A8, per-tensor activation scale</td><td class="num">0.0632</td><td class="num">7.3×</td></tr>
+          <tr><td>W8A8, per-token activation scale</td><td class="num">0.0450</td><td class="num">5.2×</td></tr>
+          <tr><td>W8A8 + SmoothQuant α=0.5, per-tensor</td><td class="num">0.0263</td><td class="num">3.0×</td></tr>
+          <tr><td>W8A8 + SmoothQuant α=0.75, per-tensor</td><td class="num">0.0137</td><td class="num">1.6×</td></tr>
+          <tr><td>W8A8 + SmoothQuant α=0.5, per-token</td><td class="num">0.0162</td><td class="num">1.9×</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note"><strong>The headline is the first two rows.</strong> Quantising the <em>weights</em> to INT8 costs almost nothing (0.0086). Adding 8-bit <em>activations</em> costs <strong>7× more</strong> (0.0632). In W8A8 essentially all of the error comes from the activation side — which is why SmoothQuant and per-token scaling exist at all, and why W4A16 with 4-bit weights can be <em>more</em> accurate than W8A8 with 8-bit everything.</p>
+
+    <p>The modern alternative is <strong>per-token dynamic</strong> activation scaling: compute each token's own <span class="katex-inline">\(\max|x|\)</span> on the fly. It costs a reduction per token but removes the need for activation calibration entirely, and it is what FP8 "dynamic" schemes do by default. The two compose — the last row above uses both, and α=0.75 beat α=0.5 on this layer, which is why the smoothing strength is a tuned parameter rather than a constant.</p>
+
+    <h3 id="errorrounding">Error-aware rounding: GPTQ and AWQ</h3>
+    <p>Round-to-nearest minimises <span class="katex-inline">\(\lVert W-\hat W\rVert\)</span>. But nobody cares about the weights — they care about the layer's <em>output</em>. GPTQ minimises the right thing:</p>
+    <div class="katex-display">$$\hat W=\arg\min_{\hat W}\ \big\lVert XW^\top-X\hat W^\top\big\rVert_2^2$$</div>
+    <p>It quantises one column at a time and pushes each column's rounding error onto the columns not yet quantised, weighted by the inverse Hessian <span class="katex-inline">\(H=2X^\top X\)</span> of that objective:</p>
+    <div class="katex-display">$$\delta_{\,>j} \;=\; -\,\frac{w_j-\hat w_j}{[H^{-1}]_{jj}}\;\cdot\;[H^{-1}]_{j,\,>j}$$</div>
+
+    <figure>
+      <div class="svg-wrap">
+        <svg viewBox="0 0 700 212" role="img" aria-labelledby="figGptq">
+          <title id="figGptq">GPTQ quantises columns left to right, pushing each column's rounding error onto the remaining unquantised columns so the layer output error stays small.</title>
+          <text x="0" y="13" font-size="11.5" font-weight="700" fill="var(--text-primary)" font-family="system-ui">GPTQ: spend the error budget on columns you have not reached yet</text>
+
+          <g font-family="system-ui" font-size="10.5">
+            <!-- done columns -->
+            <rect x="0" y="40" width="150" height="70" fill="var(--good)" opacity="0.18" stroke="var(--good)"/>
+            <text x="75" y="68" text-anchor="middle" fill="var(--good)" font-weight="700">quantised</text>
+            <text x="75" y="83" text-anchor="middle" fill="var(--text-secondary)">frozen 4-bit</text>
+            <text x="75" y="98" text-anchor="middle" fill="var(--text-secondary)">columns 1 … j−1</text>
+
+            <!-- current column -->
+            <rect x="158" y="40" width="30" height="70" fill="var(--critical)" opacity="0.28" stroke="var(--critical)" stroke-width="1.5"/>
+            <text x="173" y="128" text-anchor="middle" fill="var(--critical)" font-weight="700">col j</text>
+            <text x="173" y="141" text-anchor="middle" fill="var(--text-secondary)">round</text>
+
+            <!-- remaining -->
+            <rect x="196" y="40" width="300" height="70" fill="var(--series-1)" opacity="0.14" stroke="var(--series-1)"/>
+            <text x="346" y="68" text-anchor="middle" fill="var(--series-1)" font-weight="700">not yet quantised</text>
+            <text x="346" y="83" text-anchor="middle" fill="var(--text-secondary)">still full precision — can absorb error</text>
+            <text x="346" y="98" text-anchor="middle" fill="var(--text-secondary)">columns j+1 … K</text>
+
+            <!-- the error arrow -->
+            <path d="M188 150 C 240 172, 400 172, 470 150" stroke="var(--critical)" stroke-width="1.6" fill="none" marker-end="url(#ahG)"/>
+            <text x="330" y="186" text-anchor="middle" fill="var(--critical)" font-weight="600">push error e = (w − ŵ) / [H⁻¹]ⱼⱼ  ·  [H⁻¹]ⱼ,&gt;ⱼ</text>
+
+            <!-- H -->
+            <text x="520" y="48" fill="var(--text-primary)" font-weight="600">H = 2XᵗX</text>
+            <text x="520" y="64" fill="var(--text-secondary)">from calibration</text>
+            <text x="520" y="78" fill="var(--text-secondary)">activations (128–512</text>
+            <text x="520" y="92" fill="var(--text-secondary)">sequences is enough)</text>
+            <text x="520" y="112" fill="var(--text-secondary)">+ damping 1% · mean(diag H)</text>
+            <text x="520" y="126" fill="var(--text-secondary)">or the Cholesky fails</text>
+          </g>
+          <defs>
+            <marker id="ahG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--critical)"/>
+            </marker>
+          </defs>
+        </svg>
+      </div>
+      <figcaption>Fig 3 — GPTQ's error compensation. <code>act_order</code> additionally sorts columns by <code>diag(H)</code> so important columns are quantised while the budget is largest.</figcaption>
+    </figure>
+
+    <p><strong>AWQ</strong> attacks the same objective differently: instead of changing the rounding, it changes the <em>scale</em>. It searches a per-input-channel factor <span class="katex-inline">\(s=\overline{|X_j|}^{\;\alpha}\)</span> over a grid of <span class="katex-inline">\(\alpha\)</span>, protecting the channels the activations actually excite — the "1% salient weights" — then quantises <span class="katex-inline">\(W\!\cdot\!s\)</span> normally. No Hessian, no sequential pass, so it is much faster to produce and the result is a plain grouped-INT4 checkpoint.</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>INT4 g128 on real Qwen2.5-1.5B <code>layers.27.mlp.down_proj</code></th><th class="num">Weight err</th><th class="num">Output err<br>in-sample</th><th class="num">Output err<br>held-out</th><th class="num">Held-out<br>vs RTN</th><th class="num">Off-calib<br>degradation</th></tr></thead>
+        <tbody>
+          <tr><td>Round-to-nearest</td><td class="num">0.1096</td><td class="num">0.0714</td><td class="num">0.0748</td><td class="num">1.00×</td><td class="num">1.0×</td></tr>
+          <tr><td>AWQ (α = 0.40)</td><td class="num">0.1460</td><td class="num">0.0261</td><td class="num">0.0360</td><td class="num">2.08×</td><td class="num">1.4×</td></tr>
+          <tr><td>GPTQ</td><td class="num">0.1271</td><td class="num">0.0049</td><td class="num">0.0417</td><td class="num">1.80×</td><td class="num">8.5×</td></tr>
+          <tr><td>GPTQ + <code>act_order</code></td><td class="num">0.1146</td><td class="num">0.0015</td><td class="num">0.0351</td><td class="num">2.13×</td><td class="num">22.9×</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="chart-cap">Relative Frobenius error, 512 calibration tokens; held-out activations come from text in an unrelated domain. Reproduced exactly by <a href="quantization.ipynb">the notebook</a>.</p>
+
+    <p class="note"><strong>Read that table twice.</strong> Two separate lessons sit in it. First, every error-aware method has <em>higher weight error</em> than plain rounding and <em>lower output error</em> — AWQ has the worst weights of all (0.1460) and the second-best held-out output. Weight MSE is the wrong yardstick. Second, and more dangerous: GPTQ + <code>act_order</code>'s in-sample output error is <strong>48× lower</strong> than RTN's, but held-out it is only <strong>2.13×</strong> lower — it degrades <strong>22.9×</strong> once it leaves the calibration set, against <strong>1.4×</strong> for AWQ. GPTQ is fitting <span class="katex-inline">\(X\)</span>, not the layer. On this layer that still leaves it roughly tied with AWQ; on others AWQ comes out ahead. That is why calibration-set size and diversity are the knobs that actually matter, and the honest explanation for why GPTQ and AWQ land statistically tied in published perplexity comparisons despite GPTQ's far more elaborate machinery.</p>
+
+    <p class="chart-cap">The magnitudes are layer-dependent — on <code>layers.13.mlp.down_proj</code> the same experiment gives RTN 0.0891 held-out, AWQ 1.11× and GPTQ+<code>act_order</code> 1.19× — but the <em>pattern</em> is not: GPTQ's in-sample score always flatters it by roughly an order of magnitude, and AWQ's barely moves.</p>
+
+    <h3 id="w4a16">W4A16 vs W8A8 — what each one actually saves</h3>
+    <p>This is the distinction interviews probe, and it is purely a roofline question.</p>
+
+    <figure>
+      <div class="svg-wrap">
+        <svg viewBox="0 0 700 290" role="img" aria-labelledby="figPath">
+          <title id="figPath">W4A16 dequantises weights in registers and runs a 16-bit GEMM, cutting memory traffic only; W8A8 feeds 8-bit tensor cores, cutting traffic and FLOPs.</title>
+          <text x="0" y="13" font-size="11.5" font-weight="700" fill="var(--text-primary)" font-family="system-ui">Two data paths, two different wins</text>
+
+          <g font-family="system-ui" font-size="10.5">
+            <!-- W4A16 -->
+            <text x="0" y="40" font-size="11" font-weight="700" fill="var(--series-1)">W4A16 — weight-only (GPTQ / AWQ / Marlin)</text>
+            <rect x="0" y="50" width="86" height="40" rx="4" fill="var(--surface-1)" stroke="var(--series-1)"/>
+            <text x="43" y="66" text-anchor="middle" fill="var(--text-primary)" font-weight="600">HBM</text>
+            <text x="43" y="80" text-anchor="middle" fill="var(--series-1)" font-weight="700">4-bit W</text>
+            <path d="M90 70 L 118 70" stroke="var(--series-1)" stroke-width="1.5" marker-end="url(#ahP1)"/>
+            <rect x="122" y="50" width="104" height="40" rx="4" fill="var(--surface-1)" stroke="var(--border)"/>
+            <text x="174" y="66" text-anchor="middle" fill="var(--text-primary)" font-weight="600">dequant</text>
+            <text x="174" y="80" text-anchor="middle" fill="var(--text-secondary)">in registers</text>
+            <path d="M230 70 L 258 70" stroke="var(--series-1)" stroke-width="1.5" marker-end="url(#ahP1)"/>
+            <rect x="262" y="50" width="128" height="40" rx="4" fill="var(--surface-1)" stroke="var(--border)"/>
+            <text x="326" y="66" text-anchor="middle" fill="var(--text-primary)" font-weight="600">16-bit tensor core</text>
+            <text x="326" y="80" text-anchor="middle" fill="var(--text-secondary)">full FLOPs, unchanged</text>
+            <path d="M394 70 L 422 70" stroke="var(--series-1)" stroke-width="1.5" marker-end="url(#ahP1)"/>
+            <rect x="426" y="50" width="70" height="40" rx="4" fill="var(--surface-1)" stroke="var(--border)"/>
+            <text x="461" y="74" text-anchor="middle" fill="var(--text-primary)" font-weight="600">fp16 out</text>
+
+            <rect x="510" y="48" width="186" height="44" rx="4" fill="var(--good)" opacity="0.14"/>
+            <text x="520" y="64" fill="var(--good)" font-weight="700">traffic ↓ 3.5–3.9×</text>
+            <text x="520" y="80" fill="var(--critical)" font-weight="700">FLOPs ↓ 0× &nbsp;(slightly worse)</text>
+
+            <!-- W8A8 -->
+            <text x="0" y="140" font-size="11" font-weight="700" fill="var(--series-2)">W8A8 — weights and activations (FP8 E4M3 / INT8 + SmoothQuant)</text>
+            <rect x="0" y="150" width="86" height="40" rx="4" fill="var(--surface-1)" stroke="var(--series-2)"/>
+            <text x="43" y="166" text-anchor="middle" fill="var(--text-primary)" font-weight="600">HBM</text>
+            <text x="43" y="180" text-anchor="middle" fill="var(--series-2)" font-weight="700">8-bit W</text>
+            <path d="M90 170 L 118 170" stroke="var(--series-2)" stroke-width="1.5" marker-end="url(#ahP2)"/>
+            <rect x="122" y="150" width="104" height="40" rx="4" fill="var(--surface-1)" stroke="var(--border)"/>
+            <text x="174" y="166" text-anchor="middle" fill="var(--text-primary)" font-weight="600">quantise X</text>
+            <text x="174" y="180" text-anchor="middle" fill="var(--text-secondary)">per-token or static</text>
+            <path d="M230 170 L 258 170" stroke="var(--series-2)" stroke-width="1.5" marker-end="url(#ahP2)"/>
+            <rect x="262" y="150" width="128" height="40" rx="4" fill="var(--surface-1)" stroke="var(--series-2)" stroke-width="1.5"/>
+            <text x="326" y="166" text-anchor="middle" fill="var(--text-primary)" font-weight="600">8-bit tensor core</text>
+            <text x="326" y="180" text-anchor="middle" fill="var(--series-2)" font-weight="700">2× peak, fp32 accum</text>
+            <path d="M394 170 L 422 170" stroke="var(--series-2)" stroke-width="1.5" marker-end="url(#ahP2)"/>
+            <rect x="426" y="150" width="70" height="40" rx="4" fill="var(--surface-1)" stroke="var(--border)"/>
+            <text x="461" y="167" text-anchor="middle" fill="var(--text-primary)" font-weight="600">rescale</text>
+            <text x="461" y="181" text-anchor="middle" fill="var(--text-secondary)">→ fp16</text>
+
+            <rect x="510" y="148" width="186" height="44" rx="4" fill="var(--good)" opacity="0.14"/>
+            <text x="520" y="164" fill="var(--good)" font-weight="700">traffic ↓ 2×</text>
+            <text x="520" y="180" fill="var(--good)" font-weight="700">FLOPs ↓ 2×</text>
+          </g>
+          <defs>
+            <marker id="ahP1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="var(--series-1)"/></marker>
+            <marker id="ahP2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="var(--series-2)"/></marker>
+          </defs>
+
+          <text x="0" y="226" font-size="10.5" font-family="system-ui" fill="var(--text-secondary)">So: <tspan font-weight="700" fill="var(--text-primary)">W4A16 wins where you are memory-bound</tspan> (batch-1 decode, latency-critical serving) and <tspan font-weight="700" fill="var(--text-primary)">W8A8 wins where you are</tspan></text>
+          <text x="0" y="241" font-size="10.5" font-family="system-ui" fill="var(--text-secondary)"><tspan font-weight="700" fill="var(--text-primary)">compute-bound</tspan> (prefill, and decode at large batch). The crossover is a batch size — the chart below finds it for your configuration.</text>
+          <text x="0" y="266" font-size="10.5" font-family="system-ui" fill="var(--text-secondary)">W4A8 exists (4-bit weights, 8-bit activations) and gets both, but kernel coverage is thin: in vLLM 0.35 it needs the</text>
+          <text x="0" y="281" font-size="10.5" font-family="system-ui" fill="var(--text-secondary)"><tspan font-family="var(--mono)" fill="var(--text-primary)">humming</tspan> backend, and the documented <tspan font-family="var(--mono)" fill="var(--text-primary)">llm-compressor INT8 (W4A8)</tspan> hardware row lists only Arm CPU.</text>
+        </svg>
+      </div>
+      <figcaption>Fig 4 — Weight-only quantisation cuts bytes. Only activation quantisation cuts FLOPs.</figcaption>
+    </figure>
+
+    <!-- ===== interactive ===== -->
+    <h3 id="calculator">Live: pick a scheme for your model and GPU</h3>
+    <div class="panel">
+      <p class="panel-head">Footprint, latency floor, kernel support and the batch crossover</p>
+      <div class="controls">
+        <div class="ctl">
+          <label for="sModel">Model</label>
+          <select id="sModel">
+            <option value="qwen">Qwen2.5-1.5B (28L, h1536, 12Q/2KV)</option>
+            <option value="l8">Llama-3.1-8B (32L, h4096, 32Q/8KV)</option>
+            <option value="l70" selected>Llama-3.1-70B (80L, h8192, 64Q/8KV)</option>
+          </select>
+        </div>
+        <div class="ctl">
+          <label for="sScheme">Scheme</label>
+          <select id="sScheme">
+            <option value="bf16">BF16 / FP16 — baseline</option>
+            <option value="fp8">FP8 W8A8 (E4M3, per-channel)</option>
+            <option value="int8">INT8 W8A8 + SmoothQuant</option>
+            <option value="w4a16" selected>INT4 W4A16 g128 (GPTQ / AWQ)</option>
+            <option value="w4a16g32">INT4 W4A16 g32</option>
+            <option value="mxfp4">MXFP4 (block 32, E8M0)</option>
+            <option value="nvfp4">NVFP4 (block 16, E4M3)</option>
+            <option value="int3">INT3 g128 (research)</option>
+          </select>
+        </div>
+        <div class="ctl">
+          <label for="sGpu">GPU</label>
+          <select id="sGpu">
+            <option value="T4">T4 (Turing) — 320 GB/s, 65 TF</option>
+            <option value="A10">A10 (Ampere) — 600 GB/s, 125 TF</option>
+            <option value="A100" selected>A100 80GB (Ampere) — 2039 GB/s, 312 TF</option>
+            <option value="H100">H100 SXM (Hopper) — 3350 GB/s, 989 TF</option>
+          </select>
+        </div>
+        <div class="ctl">
+          <label for="sTP">Tensor parallel <span class="val" id="vTP">1</span></label>
+          <input type="range" id="sTP" min="0" max="3" step="1" value="0">
+        </div>
+        <div class="ctl">
+          <label for="sBatch">Batch <span class="val" id="vBatch">1</span></label>
+          <input type="range" id="sBatch" min="0" max="10" step="1" value="0">
+        </div>
+        <div class="ctl">
+          <label>Quantise embeddings &amp; LM head too</label>
+          <div class="seg" id="segEmb">
+            <button type="button" data-emb="0" aria-pressed="true">no (real default)</button>
+            <button type="button" data-emb="1" aria-pressed="false">yes</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="tiles">
+        <div class="tile" id="tileKernel"><span class="k">Kernel on this GPU</span><span class="v" id="tKernel">—</span><span class="sub" id="tKernelSub">—</span></div>
+        <div class="tile"><span class="k">Effective bits</span><span class="v" id="tBits">—</span><span class="sub" id="tBitsSub">payload + scales</span></div>
+        <div class="tile" id="tileFit"><span class="k">Weights / GPU</span><span class="v" id="tMem">—</span><span class="sub" id="tMemSub">—</span></div>
+        <div class="tile"><span class="k">Compression</span><span class="v" id="tComp">—</span><span class="sub" id="tCompSub">vs bf16, whole model</span></div>
+        <div class="tile"><span class="k">Decode ITL floor</span><span class="v" id="tITL">—</span><span class="sub" id="tITLsub">weights only, this batch</span></div>
+        <div class="tile" id="tileSpeed"><span class="k">Speedup vs bf16</span><span class="v" id="tSpeed">—</span><span class="sub" id="tSpeedSub">—</span></div>
+      </div>
+
+      <div class="legend">
+        <span><i style="background:var(--series-1)"></i>INT4 W4A16 g128</span>
+        <span><i style="background:var(--series-2)"></i>INT8 / FP8 W8A8</span>
+        <span><i style="background:var(--baseline)"></i>bf16 baseline = 1.0×</span>
+      </div>
+      <div class="chart-box"><canvas id="chartCross"></canvas></div>
+      <p class="chart-cap" id="capCross">Decode speedup against batch size, from <span class="katex-inline">\(t=\max(\text{bytes}/\beta,\ \text{FLOPs}/\pi)\)</span>. W4A16's advantage is pure bandwidth, so it decays to 1.0× once the GEMM becomes compute-bound; W8A8 keeps ~2× because its 8-bit tensor-core peak is twice the 16-bit peak. Ignores dequantisation ALU cost, which makes real W4A16 land slightly <em>below</em> 1.0× at large batch.</p>
+
+      <details class="tableview">
+        <summary>Table view — every scheme at this batch</summary>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Scheme</th><th class="num">b<sub>eff</sub></th><th class="num">GB/GPU</th><th class="num">ITL floor</th><th class="num">Speedup</th><th>Kernel here</th></tr></thead>
+            <tbody id="tbAll"></tbody>
+          </table>
+        </div>
+      </details>
+
+      <div class="chart-box" style="height:250px;margin-top:22px"><canvas id="chartFoot"></canvas></div>
+      <p class="chart-cap" id="capFoot">Weight footprint per GPU. The dashed line is this GPU's usable VRAM at 90% — anything above it will not load, whatever the accuracy.</p>
+    </div>
+
+    <h3 id="kvquant">KV cache quantisation is a separate lever</h3>
+    <p>Quantising weights does nothing for the KV cache, and at long context the KV cache is the binding constraint. It is a separate flag (<code>--kv-cache-dtype fp8</code>) and a much easier problem — KV tensors are per-token, so a per-token scale is natural.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Model</th><th>KV dtype</th><th class="num">KiB / token</th><th class="num">32k context / request</th><th class="num">Concurrent 32k requests in 60 GB</th></tr></thead>
+        <tbody>
+          <tr><td rowspan="2">Qwen2.5-1.5B</td><td>fp16</td><td class="num">28.0</td><td class="num">0.94 GB</td><td class="num">63</td></tr>
+          <tr><td>fp8</td><td class="num">14.0</td><td class="num">0.47 GB</td><td class="num">127</td></tr>
+          <tr><td rowspan="2">Llama-3.1-70B</td><td>fp16</td><td class="num">320.0</td><td class="num">10.74 GB</td><td class="num">5</td></tr>
+          <tr><td>fp8</td><td class="num">160.0</td><td class="num">5.37 GB</td><td class="num">11</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="chart-cap">KV bytes per token <span class="katex-inline">\(=2\cdot L\cdot n_{kv}\cdot d_{head}\cdot b\)</span>. FP8 KV doubles the concurrency you can serve at a given context length — which raises throughput even though it does nothing for single-stream latency.</p>
+
+    <!-- ========== 4 ========== -->
+    <h2 id="code">4 · Minimal production code</h2>
+
+    <p>Nobody writes quantisation kernels. In production you either <strong>pull a pre-quantised checkpoint</strong> or <strong>run a one-shot recipe</strong>, then serve it.</p>
+
+    <h3 id="code-serve">Serving a quantised checkpoint (vLLM)</h3>
+    <div class="codeblock"><span class="lang">bash</span>
+<pre><code class="language-bash"># vLLM reads the scheme from the checkpoint's config; --quantization is only
+# needed to override the kernel backend. This is the whole deployment step.
+vllm serve RedHatAI/Meta-Llama-3.1-70B-Instruct-quantized.w4a16 \
+  --max-model-len 8192 \
+  --kv-cache-dtype fp8 \
+  --gpu-memory-utilization 0.92
+
+# Same model, FP8 W8A8 -- but check the GPU first: FP8 W8A8 kernels exist only
+# on Ada / Hopper / Blackwell and AMD. On an A100 this still runs, silently
+# falling back to weight-only W8A16: memory saved, compute speedup lost.
+vllm serve RedHatAI/Meta-Llama-3.1-70B-Instruct-FP8 --tensor-parallel-size 2</code></pre>
+    </div>
+
+    <h3 id="code-recipe">Producing one (llm-compressor one-shot)</h3>
+    <div class="codeblock"><span class="lang">python</span>
+<pre><code class="language-python"># pip install llmcompressor==0.15.0
+from llmcompressor import oneshot
+from llmcompressor.modifiers.quantization import GPTQModifier
+from datasets import load_dataset
+
+recipe = GPTQModifier(
+    targets="Linear",
+    scheme="W4A16",              # 4-bit weights, 16-bit activations, g128
+    ignore=["lm_head"],          # never quantise the head: it is the logits
+    dampening_frac=0.01,
+)
+
+oneshot(
+    model="Qwen/Qwen2.5-1.5B-Instruct",
+    dataset=load_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft[:512]"),
+    recipe=recipe,
+    max_seq_length=2048,
+    num_calibration_samples=512,  # 128 works; 512 is the safe default
+    output_dir="Qwen2.5-1.5B-Instruct-W4A16",
+)</code></pre>
+    </div>
+
+    <p>Swap one line for a different scheme — the rest of the script is identical:</p>
+    <div class="codeblock"><span class="lang">python</span>
+<pre><code class="language-python">from llmcompressor.modifiers.quantization import QuantizationModifier
+from llmcompressor.modifiers.smoothquant import SmoothQuantModifier
+
+# FP8 dynamic: no calibration data needed at all (activation scales computed
+# per token at run time). The cheapest real win on Hopper.
+recipe = QuantizationModifier(targets="Linear", scheme="FP8_DYNAMIC", ignore=["lm_head"])
+
+# INT8 W8A8 for Ampere, where FP8 compute does not exist. SmoothQuant first:
+# order matters, the migration has to happen before the scales are fitted.
+recipe = [
+    SmoothQuantModifier(smoothing_strength=0.8),
+    GPTQModifier(targets="Linear", scheme="W8A8", ignore=["lm_head"]),
+]</code></pre>
+    </div>
+
+    <h3 id="code-scratch">From scratch, for understanding</h3>
+    <p>A fake-quantised linear layer is 15 lines, and it is enough to reproduce every accuracy number on this page. Real kernels differ only in that they keep the weights <em>packed</em> and fuse the dequantisation into the GEMM prologue.</p>
+    <div class="codeblock"><span class="lang">python</span>
+<pre><code class="language-python">import torch, torch.nn as nn
+
+class QuantLinear(nn.Module):
+    """Group-wise affine weight quantisation, dequantised on the fly (W4A16)."""
+    def __init__(self, lin: nn.Linear, bits=4, group=128):
+        super().__init__()
+        W = lin.weight.data                      # [out, in]
+        N, K = W.shape
+        assert K % group == 0
+        wg = W.reshape(-1, group).float()
+        lo, hi = wg.amin(1, keepdim=True), wg.amax(1, keepdim=True)
+        qmax = 2 ** bits - 1
+        scale = ((hi - lo) / qmax).clamp(min=1e-12)
+        zero = torch.round(-lo / scale)
+        q = torch.round(wg / scale + zero).clamp(0, qmax)
+
+        self.register_buffer("q", q.to(torch.uint8))     # real kernels pack 2/byte
+        self.register_buffer("scale", scale.half())
+        self.register_buffer("zero", zero.to(torch.uint8))
+        self.bias, self.shape, self.group = lin.bias, (N, K), group
+
+    def forward(self, x):
+        W = (self.q.float() - self.zero.float()) * self.scale.float()
+        return nn.functional.linear(x, W.reshape(self.shape).to(x.dtype), self.bias)</code></pre>
+    </div>
+
+    <!-- ========== 5 ========== -->
+    <h2 id="production">5 · In practice / production</h2>
+
+    <p>Quantisation is the layer everything else sits on top of, so the interactions matter more than the method.</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Combined with</th><th>What you have to know</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Tensor parallelism</strong></td><td>Weights are sharded along the same axis the groups run along. A shard boundary must land on a group boundary, so <code>K / TP</code> must be a multiple of <code>group_size</code>. This is the usual cause of "works at TP=2, fails at TP=8" — and why some 4-bit checkpoints refuse odd TP degrees.</td></tr>
+          <tr><td><strong>Continuous batching</strong></td><td>Decides the whole scheme choice. Latency-first / low QPS stays memory-bound → <strong>W4A16</strong>. Throughput-first with deep batches becomes compute-bound → <strong>W8A8</strong>. This is the published conclusion of the Llama-3.1 quantisation study too, not just a roofline prediction.</td></tr>
+          <tr><td><strong>KV cache quantisation</strong></td><td>Orthogonal flag, orthogonal win. Weight quant buys capacity + latency; FP8 KV buys concurrency at long context. Production usually runs both.</td></tr>
+          <tr><td><strong>Speculative decoding</strong></td><td>Compounds cleanly: quantisation lowers the per-step floor, speculation amortises steps. A quantised <em>drafter</em> is near-free. But see concept 01 — both techniques pay off in the memory-bound regime, so their gains partly overlap rather than multiply.</td></tr>
+          <tr><td><strong>MoE</strong></td><td>Experts get per-expert scales, and the router stays in high precision — a router pushed to 4-bit changes which experts fire, which is a far worse failure than a small output error. GPT-OSS ships MXFP4 experts for exactly this split.</td></tr>
+          <tr><td><strong>LoRA / QLoRA</strong></td><td>Training-time cousin: a frozen NF4 base with bf16 adapters. For <em>inference</em> you want the merged model quantised properly with GPTQ/AWQ instead — bitsandbytes NF4 is optimised for fine-tuning memory, not serving throughput.</td></tr>
+          <tr><td><strong>FlashAttention / fused kernels</strong></td><td>Independent. Quantisation shrinks the GEMM traffic; FlashAttention shrinks the attention traffic. At long context you need both, and attention quantisation (FP8 QK<sup>T</sup>) is the newer frontier.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3 id="whoships">Who ships what</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Model / stack</th><th>Native or shipped precision</th></tr></thead>
+        <tbody>
+          <tr><td>DeepSeek-V3 / R1</td><td>Trained in <strong>FP8</strong>, so the released weights <em>are</em> the quantised model — no PTQ step. Its <code>config.json</code> ships <code>quant_method: "fp8"</code>, <code>fmt: "e4m3"</code>, <code>weight_block_size: [128, 128]</code></td></tr>
+          <tr><td>GPT-OSS 120B / 20B</td><td><strong>MXFP4</strong> MoE experts; that is what makes 120B fit on one 80 GB card</td></tr>
+          <tr><td>Llama-3.1 / 3.3 (Meta + Red Hat AI)</td><td>Official <strong>FP8</strong> and community <strong>W4A16 / W8A8</strong> checkpoints</td></tr>
+          <tr><td>Qwen2.5 / Qwen3</td><td>First-party <strong>AWQ</strong> and <strong>GPTQ-Int4/Int8</strong> variants per size</td></tr>
+          <tr><td>vLLM 0.35</td><td>compressed-tensors, GPTQModel, AutoAWQ, bitsandbytes, GGUF, AMD Quark, NVIDIA ModelOpt; <code>torchao</code> marked deprecated</td></tr>
+          <tr><td>TensorRT-LLM / ModelOpt</td><td>FP8 and NVFP4 with calibration baked into the engine build</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- ========== 6 ========== -->
+    <h2 id="scale">6 · When to use it — typical scale</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Model size</th><th>Hardware</th><th>Recommended</th><th>Why</th></tr></thead>
+        <tbody>
+          <tr><td>&lt; 3B</td><td>Any single GPU</td><td><strong>Usually skip it</strong>, or FP8 if free</td><td>Already fits; the embedding table caps compression at ~2.7×, and 4-bit accuracy risk buys little</td></tr>
+          <tr><td>7–14B</td><td>T4 16 GB / A10 24 GB</td><td><strong>W4A16 g128</strong></td><td>8B bf16 is 16.1 GB — does not fit a T4 at all. W4A16 is 5.7 GB, leaving room for a real KV cache</td></tr>
+          <tr><td>7–14B</td><td>A100 / H100, high QPS</td><td><strong>FP8 W8A8</strong> (Hopper) / INT8 (Ampere)</td><td>Fits anyway; you want the compute win at batch, and FP8 is near-lossless</td></tr>
+          <tr><td>30–70B</td><td>1× A100/H100 80 GB</td><td><strong>W4A16</strong> — mandatory</td><td>70B bf16 needs 141 GB; W4A16's 39.8 GB is the only way onto one GPU</td></tr>
+          <tr><td>30–70B</td><td>2–4× 80 GB, throughput-first</td><td><strong>FP8 W8A8</strong> + TP</td><td>72.7 GB over TP=2 is comfortable, and deep batches are compute-bound</td></tr>
+          <tr><td>100B+ / MoE</td><td>8× 80 GB+</td><td><strong>FP8</strong>, or <strong>MXFP4/NVFP4</strong> on Blackwell</td><td>At this size weights dominate everything; FP4 is the current frontier</td></tr>
+          <tr><td>Any</td><td>Long context (&gt; 8k)</td><td>Add <strong>FP8 KV cache</strong></td><td>Weight quantisation does nothing for the KV cache, which is now your real limit</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- ========== 7 ========== -->
+    <h2 id="limits">7 · Limitations and shortcomings</h2>
+
+    <p>The constraint that bites most often is not accuracy, it is kernel coverage. <strong>FP8 W8A8 runs only on Ada, Hopper, Blackwell and AMD</strong>, because 8-bit float tensor-core instructions were introduced with Ada's SM 8.9 — Ampere's SM 8.0/8.6 cores have INT8 but no FP8 path. So on an A100 an FP8 checkpoint loads and silently degrades to weight-only W8A16: the memory saving survives, the 2× compute win does not.</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Shortcoming</th><th>Why it exists</th></tr></thead>
+        <tbody>
+          <tr><td>W4A16 gives back its win at large batch</td><td>The saving is bandwidth, and bandwidth stops being the bottleneck once intensity passes the ridge point. Dequantisation ALU work then makes it a net loss.</td></tr>
+          <tr><td>Weight-only quantisation does nothing for prefill</td><td>Prefill is compute-bound; the GEMM still executes in 16-bit. TTFT is unchanged or slightly worse.</td></tr>
+          <tr><td>Small models compress poorly</td><td>Embedding and LM-head tables stay in 16-bit and are 13–15% of a 1.5–8B model, capping real compression near 2.7× instead of 3.9×.</td></tr>
+          <tr><td>Calibration data shifts the result</td><td>GPTQ/AWQ fit <span class="katex-inline">\(H\)</span> or <span class="katex-inline">\(s\)</span> to whatever you calibrate on. Calibrate on English chat, serve code, and the error lands where you did not look.</td></tr>
+          <tr><td>Long-context and reasoning degrade first</td><td>Errors compound along the sequence and across chain-of-thought steps, so a model that looks lossless on short QA benchmarks can lose measurably on long reasoning traces.</td></tr>
+          <tr><td>INT3 and below need training</td><td>Below ~3.5 effective bits, post-training rounding cannot recover; you need QAT or distillation. Perplexity rises sharply at INT2.</td></tr>
+          <tr><td>Group boundaries constrain parallelism</td><td><code>K / TP</code> must be divisible by <code>group_size</code>, so a g128 checkpoint can refuse high TP degrees on narrow layers.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3 id="accuracy">How much accuracy do you actually lose?</h3>
+
+    <p>Measured here: all 196 block linears of <strong>Qwen2.5-1.5B-Instruct</strong> fake-quantised with plain <strong>round-to-nearest</strong>, perplexity on 8 × 1024 tokens of wikitext-2 test.</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Scheme</th><th class="num">b<sub>eff</sub></th><th class="num">Perplexity</th><th class="num">× baseline</th></tr></thead>
+        <tbody>
+          <tr><td>baseline (fp32)</td><td class="num">16.000</td><td class="num">12.476</td><td class="num">1.000</td></tr>
+          <tr><td>INT8 per-channel</td><td class="num">8.000</td><td class="num">12.514</td><td class="num">1.003</td></tr>
+          <tr><td>INT4 per-tensor</td><td class="num">4.000</td><td class="num">20.041</td><td class="num">1.606</td></tr>
+          <tr><td>INT4 g128</td><td class="num">4.156</td><td class="num">14.043</td><td class="num">1.126</td></tr>
+          <tr><td>INT4 g32</td><td class="num">4.625</td><td class="num">13.469</td><td class="num">1.080</td></tr>
+          <tr><td>INT3 g128</td><td class="num">3.156</td><td class="num">34.123</td><td class="num">2.735</td></tr>
+          <tr><td>INT2 g128</td><td class="num">2.156</td><td class="num">1 830 630</td><td class="num">146 737</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="chart-cap"><strong>INT8 is free</strong> (+0.3%). <strong>Grouping is what makes 4-bit viable</strong>: per-tensor costs +61%, g128 only +12.6%. <strong>INT2 does not degrade, it collapses</strong> — six figures, which is why below ~3.5 effective bits you need QAT, not better rounding. And g32 genuinely beats g128 here (+8.0% vs +12.6%), contradicting the usual "within noise" claim — on a model this small with naive rounding, the extra 0.47 bit earns its keep.</p>
+
+    <p class="note"><strong>Calibrate your expectations before comparing to the table below.</strong> +12.6% perplexity for INT4 g128 looks far worse than a "~99.4% recovery" headline. Three reasons, all of which matter: this is <strong>naive round-to-nearest</strong>, not GPTQ or AWQ; <strong>1.5B models are much more fragile</strong> than the 8B–405B the paper measured; and <strong>perplexity amplifies</strong> differences that downstream task accuracy mostly absorbs. The lesson is not that INT4 is bad — it is that the <em>method</em> and the <em>model size</em> do most of the work, so never quote a 4-bit accuracy number without both.</p>
+
+    <p>The most systematic public answer measured the whole Llama-3.1 family (8B / 70B / 405B) across academic and real-prompt benchmarks:</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Scheme</th><th class="num">Average recovery vs bf16</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr><td>FP8 W8A8 (dynamic)</td><td class="num">~100%</td><td>Effectively lossless at every size; the default if your GPU supports it</td></tr>
+          <tr><td>INT8 W8A8 (tuned, SmoothQuant + GPTQ)</td><td class="num">~99.75%</td><td>1–3% degradation if <em>not</em> tuned — the tuning is the whole job</td></tr>
+          <tr><td>INT4 W4A16 g128</td><td class="num">~99.4%</td><td>Worst single task ~96.9%; stayed above 96% even at 405B</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="chart-cap">Kurtic et al., <em>"Give Me BF16 or Give Me Death"? Accuracy-Performance Trade-offs in LLM Quantization</em> (ACL 2025, <a href="https://arxiv.org/abs/2411.02355" target="_blank" rel="noopener">arXiv:2411.02355</a>). Vendor-adjacent (Neural Magic / Red Hat AI), but it is the broadest evaluation published and its deployment conclusion — W4A16 for synchronous serving, W8A8 for continuous batching — is exactly the roofline crossover above.</p>
+
+    <!-- ========== 8 ========== -->
+    <h2 id="alternatives">8 · What's preferred instead and why</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Alternative</th><th>When it wins</th><th>Trade-off</th></tr></thead>
+        <tbody>
+          <tr><td><strong>FP8 (over INT4)</strong></td><td>Hopper/Ada/Blackwell, throughput-first, accuracy-critical</td><td>Only 2× compression — won't fit 70B on one GPU; useless on Ampere</td></tr>
+          <tr><td><strong>INT4 W4A16 (over FP8)</strong></td><td>Must fit on fewer GPUs; batch-1 latency; Ampere and Turing</td><td>No FLOP saving; evaporates at large batch; needs calibration</td></tr>
+          <tr><td><strong>A smaller model</strong></td><td>When a 8B at bf16 beats a 70B at INT3 — it usually does</td><td>Distillation effort; capability ceiling is genuinely lower</td></tr>
+          <tr><td><strong>Distillation</strong></td><td>You control training and want a permanently cheaper model</td><td>Expensive, needs data, weeks not hours; composes <em>with</em> quantisation</td></tr>
+          <tr><td><strong>Structured sparsity (2:4)</strong></td><td>Ampere+ with sparse tensor cores, combined with quantisation</td><td>Real speedup well below the 2× spec; usually needs retraining</td></tr>
+          <tr><td><strong>MoE</strong></td><td>Cut active FLOPs rather than bytes per weight</td><td>Total memory goes <em>up</em>; routing adds latency variance</td></tr>
+          <tr><td><strong>Speculative decoding</strong></td><td>Latency-bound decode, batch small — same regime as W4A16</td><td>Overlapping win, not additive; collapses at high batch (concept 01)</td></tr>
+          <tr><td><strong>KV quantisation</strong></td><td>Long context, concurrency-bound</td><td>Does nothing for weights or single-stream latency</td></tr>
+          <tr><td><strong>GPTQ vs AWQ</strong></td><td>GPTQ when you can afford the Hessian pass and have diverse calibration data; AWQ when you want it fast, or when calibration data is thin</td><td>Both emit grouped INT4. Held-out output error on a real layer puts them within a few percent of each other (GPTQ+act_order 2.13× vs AWQ 2.08× over RTN), despite GPTQ's in-sample score looking 48× better — GPTQ's extra machinery mostly buys calibration-set fit, so its advantage depends on calibration quality in a way AWQ's does not</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3 id="libs">Which library, as of December 2026</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Library</th><th class="num">Latest</th><th>Status</th></tr></thead>
+        <tbody>
+          <tr><td><code>llmcompressor</code></td><td class="num">0.15.0</td><td><strong>The default path</strong> for producing vLLM-ready checkpoints (GPTQ, AWQ, SmoothQuant, FP8, NVFP4/MXFP4)</td></tr>
+          <tr><td><code>compressed-tensors</code></td><td class="num">0.20.1</td><td>The checkpoint format llm-compressor emits and vLLM/transformers read</td></tr>
+          <tr><td><code>gptqmodel</code></td><td class="num">7.14.0</td><td>Actively maintained GPTQ; the successor to <code>auto-gptq</code></td></tr>
+          <tr><td><code>bitsandbytes</code></td><td class="num">0.50.2</td><td>NF4/INT8 for <em>fine-tuning</em> memory; not a serving-throughput choice</td></tr>
+          <tr><td><code>auto-gptq</code></td><td class="num">0.7.1</td><td><strong>Unmaintained</strong> — last release March 2024. Use <code>gptqmodel</code></td></tr>
+          <tr><td><code>autoawq</code></td><td class="num">0.2.9</td><td><strong>Stale</strong> — last release May 2025. AWQ lives on inside llm-compressor</td></tr>
+          <tr><td><code>torchao</code></td><td class="num">0.18.0</td><td>Fine for PyTorch-native work, but <strong>deprecated as a vLLM backend</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="chart-cap">Versions read from PyPI on 2026-12-10. The tell for an interview: naming <code>auto-gptq</code> or <code>autoawq</code> as the tool you'd reach for dates your knowledge by about two years.</p>
+
+    <!-- ========== 9 ========== -->
+    <h2 id="qa">9 · Interview Q&amp;A</h2>
+
+    <details>
+      <summary>Why does INT4 speed up decode but not prefill?</summary>
+      <p>Decode at modest batch is memory-bound: the step time is weight-bytes ÷ bandwidth, so cutting bytes ~3.9× cuts time ~3.9×. Prefill is compute-bound, and W4A16 dequantises to 16-bit before the GEMM — identical FLOPs on the same tensor cores. You get zero, minus the dequantisation ALU overhead. To speed up prefill you must quantise the <em>activations</em> as well, so the GEMM itself runs on 8-bit tensor cores.</p>
+    </details>
+
+    <details>
+      <summary>Our A100 fleet runs an FP8 checkpoint and we measured no speedup. Why?</summary>
+      <p>Because A100 is Ampere (SM 8.0) and FP8 tensor-core instructions start with Ada (SM 8.9). vLLM does not error — it falls back to a weight-only kernel with 16-bit activations, so you get the 2× memory saving and none of the compute win. The fix is either INT8 W8A8, which Ampere does support, or Ada/Hopper hardware. Always confirm the <em>kernel</em> that was selected, not just that the checkpoint loaded.</p>
+    </details>
+
+    <details>
+      <summary>Why can weights use per-channel scales but activations can't?</summary>
+      <p>Weights are static, so any scale you like can be computed offline and stored. Activations are produced at run time; a per-input-channel scale would have to be known before the activation exists, and the reduction needed to compute it does not fuse into the GEMM's K-dimension layout. The two real answers are <strong>per-token dynamic</strong> scaling (a cheap row-wise reduction that <em>does</em> fuse) and <strong>SmoothQuant</strong>, which moves the per-channel range into the weights where scales are free.</p>
+    </details>
+
+    <details>
+      <summary>GPTQ produces weights with higher error than round-to-nearest. Is it broken?</summary>
+      <p>No — that is the design. GPTQ minimises output error <span class="katex-inline">\(\lVert XW^\top - X\hat W^\top\rVert\)</span>, not weight error, and deliberately moves error into directions the calibration activations barely excite. Measured on a real Qwen2.5 projection its weight error is 1.16× worse than RTN while its held-out output error is 1.8× better. Judging a quantiser by weight MSE will make you pick the worse method.</p>
+    </details>
+
+    <details>
+      <summary>How would you tell whether a quantisation recipe is actually working?</summary>
+      <p>Not on the calibration set. GPTQ least-squares against the calibration activations, so an in-sample output error is close to meaningless — measured on a real Qwen2.5 layer GPTQ+<code>act_order</code> reads 48× better than round-to-nearest in sample and 2.1× better held-out — a 22.9× degradation off-calibration. AWQ, which fits one scalar, degrades only 1.4×. So: evaluate on held-out data in the domain you will actually serve, use downstream task metrics rather than proxy loss, and treat the calibration set's size and diversity as the real hyperparameters. This is also the honest explanation for why GPTQ and AWQ tie in published perplexity tables.</p>
+    </details>
+
+    <details>
+      <summary>What does <code>group_size=128</code> actually cost, and why not 32 everywhere?</summary>
+      <p>Each group stores an fp16 scale and a 4-bit zero point, so <span class="katex-inline">\(b_{\text{eff}} = 4 + 20/128 = 4.156\)</span> bits. At g=32 that becomes 4.625 bits — a further 11% of memory, 4 GB on a 70B model. The honest answer about what that buys is "it depends": measured on Qwen2.5-1.5B with round-to-nearest, g32 is genuinely ahead (+8.0% vs +12.6% perplexity), but the gap narrows with GPTQ/AWQ and with larger models, where g128 already sits on the flat part of the curve. Smaller groups also mean more scale lookups per GEMM tile and a slower kernel. So g128 is the default because accuracy has <em>usually</em> flattened by then while metadata is still cheap — and g32 is a real option when a small model on a cheap recipe is not recovering.</p>
+    </details>
+
+    <details>
+      <summary>Difference between NVFP4 and MXFP4?</summary>
+      <p>Same 4-bit element (E2M1: 1 sign, 2 exponent, 1 mantissa), different blocking. MXFP4 uses 32-element blocks with a power-of-two E8M0 scale → 4.25 effective bits. NVFP4 uses 16-element blocks with a floating-point E4M3 scale (plus an FP32 per-tensor scale) → 4.5 effective bits. NVFP4 is more accurate because a finer block tracks local range better and an E4M3 scale can normalise a block's peak to the top of the E2M1 range, which a power-of-two scale cannot. Both need Blackwell tensor cores; on older GPUs they fall back to weight-only W4A16.</p>
+    </details>
+
+    <details>
+      <summary>Why is <code>lm_head</code> almost always excluded?</summary>
+      <p>It produces the logits directly, so its error is not attenuated by any downstream layer — it lands straight in the sampling distribution, and the gap between the top two logits is often small. It is also big and tied to the embedding in many models, so quantising it risks both the sampling behaviour and the embedding lookup. The memory it would save is modest; the risk is not.</p>
+    </details>
+
+    <details>
+      <summary>When would you choose W8A8 over W4A16 for the same model?</summary>
+      <p>When you are throughput-first and the model already fits. Deep continuous batching pushes decode past the ridge point into compute-bound territory, where W4A16's bandwidth saving is worth nothing and W8A8's 8-bit tensor cores give a real ~2×. The crossover is a batch size you can compute: W4A16 holds its ~3.9× while the GEMM stays memory-bound and decays to 1.0× after. For 70B on an H100 that is in the low hundreds of concurrent sequences.</p>
+    </details>
+
+    <details>
+      <summary>Can you quantise the KV cache to 4 bits as well?</summary>
+      <p>FP8 KV is routine and close to free; INT4 KV is not production-standard. The KV cache is read by attention with no opportunity to re-fit scales per group the way weights allow, and errors there compound over the whole sequence — a corrupted early key degrades every later token. FP8 keeps enough exponent range to be safe; 4-bit KV generally needs per-channel keys, per-token values and careful handling of the attention sink, which is still active research.</p>
+    </details>
+
+    <details>
+      <summary>Is quantisation-aware training worth it for inference?</summary>
+      <p>Not at 8 or 4 bits — post-training quantisation already recovers ~99–100%, and PTQ takes minutes against days for QAT. QAT earns its cost below about 3.5 effective bits, where rounding alone cannot recover, and in models that are already quantisation-hostile (very small, heavily distilled, or trained in low precision near the edge of their range). The practical order is: PTQ first, measure, and only reach for QAT if 4-bit genuinely fails your evals.</p>
+    </details>
+
+    <!-- ========== 10 ========== -->
+    <h2 id="cheatsheet">10 · Cheat sheet</h2>
+    <ul>
+      <li><strong>W4A16 cuts bytes, W8A8 cuts bytes <em>and</em> FLOPs.</strong> Memory-bound (small batch, latency) → INT4. Compute-bound (deep batch, prefill) → FP8/INT8.</li>
+      <li><strong><span class="katex-inline">\(b_{\text{eff}} = b + (b_s+b_z)/g\)</span></strong> — g128 asymmetric INT4 is 4.156 bits, not 4. And real compression is lower still: embeddings stay 16-bit.</li>
+      <li><strong>Scales are set by the group maximum.</strong> Weights → per-channel/per-group is easy. Activations → outliers + no offline scale, hence SmoothQuant or per-token dynamic.</li>
+      <li><strong>GPTQ/AWQ optimise output error, not weight error</strong>, and are worse on the weights <em>on purpose</em>.</li>
+      <li><strong>FP8 compute needs Ada/Hopper/Blackwell.</strong> Ampere (A100/A10) has INT8 only — an FP8 checkpoint there quietly becomes W8A16.</li>
+      <li><strong>Exclude <code>lm_head</code>; quantise the KV cache separately</strong> (<code>--kv-cache-dtype fp8</code>).</li>
+    </ul>
+
+    <p class="note"><strong>Reproduce every number here</strong> in <a href="quantization.ipynb">the notebook</a> — it validates the parameter and footprint formulas against the real checkpoint, implements GPTQ, AWQ and SmoothQuant from scratch, and asserts the invariants (SmoothQuant exactness, error monotonic in bits, GPTQ beating RTN on output error).</p>
+
+  </main>
+
+  <aside class="toc">
+    <p class="toc-title">On this page</p>
+    <nav id="tocList"></nav>
+  </aside>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" integrity="sha384-7zkQWkzuo3B5mTepMUcHkMB5jZaolc2xDwL6VFqjFALcbeS9Ggm/Yr2r3Dy4lfFg" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" integrity="sha384-43gviWU0YVjaDtb/GhzOouOXtZMP/7XUzwPTstBeZFe/+rCMvRwr4yROQP43s0Xk" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="../assets/docs.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ---------------------------------------------------------------- model data
+  // Parameter split validated against the real checkpoints (see the notebook):
+  // `lin` is what a quantiser touches; `other` (embeddings, LM head, norms and
+  // Qwen's QKV biases) stays in 16-bit. These three sum to the true parameter
+  // count: Qwen 1,543,714,304 / Llama-8B 8,030,261,248 / Llama-70B 70,553,706,496.
+  const MODELS = {
+    qwen: { name: "Qwen2.5-1.5B", lin: 1310195712, emb: 233373696, other: 144896 },
+    l8:   { name: "Llama-3.1-8B", lin: 6979321856, emb: 1050673152, other: 266240 },
+    l70:  { name: "Llama-3.1-70B", lin: 68451041280, emb: 2101346304, other: 1318912 },
+  };
+
+  // VRAM GB, HBM GB/s, dense 16-bit TFLOP/s, dense 8-bit TOP/s, arch.
+  // All from NVIDIA datasheets, dense (not the "with sparsity" headline).
+  const GPUS = {
+    T4:   { vram: 16, bw: 320,  tf16: 65,  tf8: 130,  arch: "turing" },
+    A10:  { vram: 24, bw: 600,  tf16: 125, tf8: 250,  arch: "ampere" },
+    A100: { vram: 80, bw: 2039, tf16: 312, tf8: 624,  arch: "ampere" },
+    H100: { vram: 80, bw: 3350, tf16: 989, tf8: 1979, arch: "hopper" },
+  };
+
+  // needs = architectures whose kernels run this scheme's ACTIVATION precision.
+  // Where they are missing, vLLM 0.35 keeps the quantised weights and runs
+  // activations in 16-bit ("Activation Quantization Fallbacks" in its docs).
+  const SCHEMES = [
+    { id: "bf16",      label: "BF16 / FP16",        wb: 16, g: null, sb: 0,  zb: 0, ab: 16, needs: null },
+    { id: "fp8",       label: "FP8 W8A8",           wb: 8,  g: null, sb: 0,  zb: 0, ab: 8,  needs: ["ada", "hopper", "blackwell"] },
+    { id: "int8",      label: "INT8 W8A8 + SQ",     wb: 8,  g: null, sb: 0,  zb: 0, ab: 8,  needs: ["turing", "ampere", "ada", "hopper"] },
+    { id: "w4a16",     label: "INT4 W4A16 g128",    wb: 4,  g: 128,  sb: 16, zb: 4, ab: 16, needs: null },
+    { id: "w4a16g32",  label: "INT4 W4A16 g32",     wb: 4,  g: 32,   sb: 16, zb: 4, ab: 16, needs: null },
+    { id: "mxfp4",     label: "MXFP4 (block 32)",   wb: 4,  g: 32,   sb: 8,  zb: 0, ab: 16, needs: null, noTuring: true },
+    { id: "nvfp4",     label: "NVFP4 (block 16)",   wb: 4,  g: 16,   sb: 8,  zb: 0, ab: 4,  needs: ["blackwell"] },
+    { id: "int3",      label: "INT3 g128",          wb: 3,  g: 128,  sb: 16, zb: 4, ab: 16, needs: null },
+  ];
+  const SCH = {};
+  SCHEMES.forEach(function (s) { SCH[s.id] = s; });
+
+  const TPS = [1, 2, 4, 8];
+  const BATCHES = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
+
+  function effBits(s) { return s.g === null ? s.wb : s.wb + (s.sb + s.zb) / s.g; }
+
+  // Bytes of weights the whole model holds under scheme s.
+  function weightBytes(m, s, quantEmb) {
+    const e = effBits(s);
+    if (quantEmb) return (m.lin + m.emb + m.other) * e / 8;
+    return m.lin * e / 8 + (m.emb + m.other) * 2;
+  }
+
+  // Does this GPU run the scheme's activation precision natively?
+  function kernelStatus(s, gpu) {
+    const arch = GPUS[gpu].arch;
+    if (s.noTuring && arch === "turing") {
+      return { state: "unsupported", note: "Marlin MXFP4 is not available on Turing" };
+    }
+    if (s.ab === 16 || s.needs === null) {
+      return { state: "native", note: "weight-only kernel, 16-bit activations" };
+    }
+    if (s.needs.indexOf(arch) >= 0) {
+      return { state: "native", note: s.ab + "-bit activations on " + arch + " tensor cores" };
+    }
+    return { state: "fallback", note: "no " + s.ab + "-bit kernel on " + arch + " → runs as W" + s.wb + "A16" };
+  }
+
+  // Decode step time for one GPU of a TP group: max(traffic, compute).
+  function stepTime(m, s, gpu, tp, batch, quantEmb) {
+    const G = GPUS[gpu];
+    const st = kernelStatus(s, gpu);
+    const actBits = st.state === "native" ? s.ab : 16;
+    const bytes = weightBytes(m, s, quantEmb) / tp;
+    const flops = 2 * (m.lin / tp) * batch;
+    // 8-bit activations use the 8-bit tensor-core peak; 16-bit uses the 16-bit peak.
+    const peak = (actBits <= 8 ? G.tf8 : G.tf16) * 1e12;
+    const tMem = bytes / (G.bw * 1e9);
+    const tCmp = flops / peak;
+    return { t: Math.max(tMem, tCmp), tMem: tMem, tCmp: tCmp,
+             bound: tMem >= tCmp ? "memory" : "compute", bytes: bytes, status: st };
+  }
+
+  // -------------------------------------------------------------------- state
+  const el = function (id) { return document.getElementById(id); };
+  const state = { model: "l70", scheme: "w4a16", gpu: "A100", tp: 0, batch: 0, emb: 0 };
+
+  let chartCross = null, chartFoot = null;
+
+  function fmtMs(x) {
+    const ms = x * 1e3;
+    if (ms < 1) return (ms * 1e3).toFixed(0) + " µs";
+    return ms.toFixed(ms < 10 ? 2 : 1) + " ms";
+  }
+
+  function render() {
+    const m = MODELS[state.model];
+    const s = SCH[state.scheme];
+    const gpu = state.gpu, G = GPUS[gpu];
+    const tp = TPS[state.tp], batch = BATCHES[state.batch];
+    const quantEmb = state.emb === 1;
+
+    el("vTP").textContent = tp;
+    el("vBatch").textContent = batch;
+
+    // --- kernel tile
+    const st = kernelStatus(s, gpu);
+    const kt = el("tileKernel");
+    const words = { native: "native", fallback: "falls back", unsupported: "unsupported" };
+    el("tKernel").textContent = words[st.state];
+    el("tKernelSub").textContent = st.note;
+    kt.style.borderColor = st.state === "native" ? "var(--good)"
+      : st.state === "fallback" ? "var(--warning)" : "var(--critical)";
+
+    // --- bits / memory
+    const e = effBits(s);
+    el("tBits").textContent = e.toFixed(3);
+    el("tBitsSub").textContent = s.g === null ? "per-channel, no group metadata"
+      : s.wb + " bit + " + (s.sb + s.zb) + "/" + s.g + " metadata";
+
+    const by = weightBytes(m, s, quantEmb);
+    const perGpu = by / tp;
+    el("tMem").textContent = (perGpu / 1e9).toFixed(2) + " GB";
+    const budget = G.vram * 0.9;
+    const fits = perGpu / 1e9 <= budget;
+    el("tMemSub").textContent = fits
+      ? "fits " + G.vram + " GB at TP=" + tp + " (" + (perGpu / 1e9 / G.vram * 100).toFixed(0) + "% of VRAM)"
+      : "DOES NOT FIT " + G.vram + " GB at TP=" + tp;
+    el("tileFit").style.borderColor = fits ? "" : "var(--critical)";
+
+    const base16 = weightBytes(m, SCH.bf16, false);
+    el("tComp").textContent = (base16 / by).toFixed(2) + "×";
+    el("tCompSub").textContent = quantEmb
+      ? "embeddings quantised too (not what libraries do)"
+      : "capped by the " + (m.emb / (m.lin + m.emb + m.other) * 100).toFixed(1) + "% kept at 16 bit";
+
+    // --- latency + speedup
+    const r = stepTime(m, s, gpu, tp, batch, quantEmb);
+    const r0 = stepTime(m, SCH.bf16, gpu, tp, batch, false);
+    el("tITL").textContent = fmtMs(r.t);
+    el("tITLsub").textContent = r.bound + "-bound at batch " + batch;
+    const sp = r0.t / r.t;
+    el("tSpeed").textContent = sp.toFixed(2) + "×";
+    el("tSpeedSub").textContent = r.bound === "compute"
+      ? "compute-bound: bandwidth saving is spent"
+      : "memory-bound: the full traffic saving lands";
+    el("tileSpeed").style.borderColor = sp >= 1.5 ? "var(--good)" : sp > 1.05 ? "" : "var(--warning)";
+
+    // --- table of all schemes
+    let rows = "";
+    SCHEMES.forEach(function (sc) {
+      const rr = stepTime(m, sc, gpu, tp, batch, quantEmb);
+      const b = weightBytes(m, sc, quantEmb) / tp / 1e9;
+      const spp = r0.t / rr.t;
+      const col = rr.status.state === "native" ? "var(--good)"
+        : rr.status.state === "fallback" ? "var(--warning)" : "var(--critical)";
+      rows += "<tr" + (sc.id === s.id ? " style='background:var(--accent-wash)'" : "") + ">"
+        + "<td>" + sc.label + "</td>"
+        + "<td class='num'>" + effBits(sc).toFixed(3) + "</td>"
+        + "<td class='num'>" + b.toFixed(2) + "</td>"
+        + "<td class='num'>" + fmtMs(rr.t) + "</td>"
+        + "<td class='num'>" + spp.toFixed(2) + "×</td>"
+        + "<td style='color:" + col + "'>" + words[rr.status.state] + "</td></tr>";
+    });
+    el("tbAll").innerHTML = rows;
+
+    drawCross(m, gpu, tp, quantEmb, batch);
+    drawFoot(m, gpu, tp, quantEmb);
+  }
+
+  // ------------------------------------------------------------- the crossover
+  function drawCross(m, gpu, tp, quantEmb, batch) {
+    const TH = window.docsChartTheme ? window.docsChartTheme() : {};
+    const series = [
+      { s: SCH.w4a16, colour: TH.series1 || "#257de0", label: "INT4 W4A16 g128" },
+      { s: SCH.int8, colour: TH.series2 || "#f47230", label: "INT8 / FP8 W8A8" },
+    ];
+    const data = series.map(function (o) {
+      return BATCHES.map(function (b) {
+        return stepTime(m, SCH.bf16, gpu, tp, b, false).t
+             / stepTime(m, o.s, gpu, tp, b, quantEmb).t;
+      });
+    });
+
+    const ds = series.map(function (o, i) {
+      // tension 0: a spline overshot the flat 3.55x plateau around batch 32,
+      // drawing a value higher than any point in the data.
+      return { label: o.label, data: data[i], borderColor: o.colour,
+               backgroundColor: o.colour, borderWidth: 2, pointRadius: 0,
+               tension: 0, order: 1 };
+    });
+    ds.push({ label: "bf16 baseline", data: BATCHES.map(function () { return 1; }),
+              borderColor: TH.baseline || "#9aa4b2", borderWidth: 1.5,
+              borderDash: [5, 4], pointRadius: 0, order: 3 });
+    // marker for the batch currently selected
+    ds.push({ label: "selected batch", data: BATCHES.map(function (b) {
+                return b === batch ? data[0][BATCHES.indexOf(b)] : null; }),
+              borderColor: TH.series1 || "#257de0", backgroundColor: TH.series1 || "#257de0",
+              pointRadius: 4, showLine: false, order: 0 });
+
+    const cfg = {
+      type: "line",
+      data: { labels: BATCHES.map(String), datasets: ds },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        animation: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: { callbacks: { label: function (c) {
+            return c.dataset.label + ": " + c.parsed.y.toFixed(2) + "×"; } } },
+        },
+        scales: {
+          x: { title: { display: true, text: "concurrent sequences (batch)", color: TH.textSecondary },
+               grid: { color: TH.gridline }, ticks: { color: TH.textSecondary } },
+          y: { title: { display: true, text: "decode speedup vs bf16", color: TH.textSecondary },
+               beginAtZero: true, grid: { color: TH.gridline },
+               ticks: { color: TH.textSecondary, callback: function (v) { return v + "×"; } } },
+        },
+      },
+      plugins: [{
+        id: "endLabels",
+        afterDatasetsDraw: function (c) {
+          const ctx = c.ctx;
+          ctx.save();
+          ctx.font = "600 11px system-ui";
+          ctx.textBaseline = "middle";
+          [0, 1, 2].forEach(function (i) {
+            const meta = c.getDatasetMeta(i);
+            const pts = meta.data;
+            if (!pts || !pts.length) return;
+            const last = pts[pts.length - 1];
+            ctx.fillStyle = c.data.datasets[i].borderColor;
+            ctx.textAlign = "right";
+            const txt = i === 2 ? "bf16 1.0×"
+              : c.data.datasets[i].data[BATCHES.length - 1].toFixed(2) + "×";
+            ctx.fillText(txt, last.x - 6, last.y + (i === 2 ? 11 : -9));
+          });
+          ctx.restore();
+        },
+      }],
+    };
+    if (chartCross) { chartCross.destroy(); }
+    chartCross = new Chart(el("chartCross"), cfg);
+
+    const cross = BATCHES.find(function (b, i) { return data[0][i] < data[1][i]; });
+    el("capCross").innerHTML = "Decode speedup against batch size on <strong>" + gpu
+      + "</strong> at TP=" + tp + ". "
+      + (cross ? "W8A8 overtakes W4A16 at <strong>batch ≈ " + cross + "</strong>."
+               : "W4A16 stays ahead across this whole batch range.")
+      + " Computed from <span class='katex-inline'>\\(t=\\max(\\text{bytes}/\\beta,\\ \\text{FLOPs}/\\pi)\\)</span>;"
+      + " dequantisation ALU cost is ignored, which in reality pushes W4A16 slightly below 1.0× at large batch.";
+    if (window.renderMathInElement) {
+      window.renderMathInElement(el("capCross"), {
+        delimiters: [{ left: "\\(", right: "\\)", display: false }], throwOnError: false });
+    }
+  }
+
+  // ------------------------------------------------------------ footprint bars
+  function drawFoot(m, gpu, tp, quantEmb) {
+    const TH = window.docsChartTheme ? window.docsChartTheme() : {};
+    const labels = SCHEMES.map(function (s) { return s.label; });
+    const vals = SCHEMES.map(function (s) { return weightBytes(m, s, quantEmb) / tp / 1e9; });
+    const budget = GPUS[gpu].vram * 0.9;
+    const cols = SCHEMES.map(function (s, i) {
+      return vals[i] > budget ? (TH.critical || "#d7263d")
+        : s.id === state.scheme ? (TH.series1 || "#257de0") : (TH.gridline || "#d8dee6");
+    });
+
+    const cfg = {
+      type: "bar",
+      data: { labels: labels, datasets: [{ data: vals, backgroundColor: cols, borderWidth: 0 }] },
+      options: {
+        responsive: true, maintainAspectRatio: false, animation: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: { callbacks: { label: function (c) { return c.parsed.y.toFixed(2) + " GB/GPU"; } } },
+        },
+        scales: {
+          x: { grid: { display: false }, ticks: { color: TH.textSecondary, maxRotation: 50, minRotation: 30, font: { size: 10 } } },
+          y: { title: { display: true, text: "GB per GPU", color: TH.textSecondary },
+               beginAtZero: true, grid: { color: TH.gridline }, ticks: { color: TH.textSecondary } },
+        },
+      },
+      plugins: [{
+        id: "vramLine",
+        afterDatasetsDraw: function (c) {
+          const y = c.scales.y.getPixelForValue(budget);
+          if (!isFinite(y) || y < c.chartArea.top) return;
+          const ctx = c.ctx;
+          ctx.save();
+          ctx.strokeStyle = TH.baseline || "#9aa4b2";
+          ctx.setLineDash([5, 4]);
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(c.chartArea.left, y);
+          ctx.lineTo(c.chartArea.right, y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = TH.baseline || "#9aa4b2";
+          ctx.font = "600 11px system-ui";
+          // Right-aligned: the tall bars are on the left, so a left-anchored
+          // label sat on top of one.
+          ctx.textAlign = "right";
+          ctx.fillText(gpu + " usable (" + budget.toFixed(0) + " GB)", c.chartArea.right - 6, y - 7);
+          ctx.restore();
+        },
+      }],
+    };
+    if (chartFoot) { chartFoot.destroy(); }
+    chartFoot = new Chart(el("chartFoot"), cfg);
+
+    el("capFoot").innerHTML = "Weight footprint per GPU for <strong>" + m.name
+      + "</strong> at TP=" + tp + ". Dashed line is 90% of " + gpu + "'s "
+      + GPUS[gpu].vram + " GB — bars above it cannot load, whatever their accuracy."
+      + (quantEmb ? " <strong>Embeddings included</strong>, which real quantisers do not do." : "");
+  }
+
+  // ------------------------------------------------------------------- wiring
+  el("sModel").addEventListener("change", function (e) { state.model = e.target.value; render(); });
+  el("sScheme").addEventListener("change", function (e) { state.scheme = e.target.value; render(); });
+  el("sGpu").addEventListener("change", function (e) { state.gpu = e.target.value; render(); });
+  el("sTP").addEventListener("input", function (e) { state.tp = +e.target.value; render(); });
+  el("sBatch").addEventListener("input", function (e) { state.batch = +e.target.value; render(); });
+  Array.prototype.forEach.call(el("segEmb").querySelectorAll("button"), function (b) {
+    b.addEventListener("click", function () {
+      state.emb = +b.dataset.emb;
+      Array.prototype.forEach.call(el("segEmb").querySelectorAll("button"), function (o) {
+        o.setAttribute("aria-pressed", String(o === b));
+      });
+      render();
+    });
+  });
+
+  render();
+  window.addEventListener("resize", function () { render(); });
+})();
+</script>
+</body>
+</html>
