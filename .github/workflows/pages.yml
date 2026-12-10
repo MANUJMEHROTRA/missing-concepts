@@ -1,0 +1,47 @@
+name: Deploy site to GitHub Pages
+
+# Publishes the whole repo as a static site on every push to main.
+# Requires Settings -> Pages -> Source = "GitHub Actions" (not "Deploy from a branch").
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: # lets you re-publish by hand from the Actions tab
+
+permissions:
+  contents: read
+  pages: write # deploy-pages needs this
+  id-token: write # deploy-pages authenticates with an OIDC token
+
+# One deploy at a time. cancel-in-progress stays false so a push during a
+# deploy queues behind it instead of leaving the site half-published.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check the manifest and every concept it declares
+        run: python3 .github/scripts/check_site.py
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload the repo as the site artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          # The repo root *is* the site. The action's tar already drops .git,
+          # .github and every other dotfile, so .claude/ stays out. .nojekyll
+          # is dropped too and isn't needed: Actions deploys never run Jekyll.
+          path: .
+
+      - name: Deploy
+        id: deploy
+        uses: actions/deploy-pages@v5

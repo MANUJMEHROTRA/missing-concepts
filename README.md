@@ -32,4 +32,14 @@ Every concept, in this order:
 
 ---
 
-*Enable Pages: Settings → Pages → Deploy from branch → main / (root).*
+## Publishing
+
+Every push to `main` publishes the site through [`.github/workflows/pages.yml`](.github/workflows/pages.yml) — no manual step. The workflow first runs [`.github/scripts/check_site.py`](.github/scripts/check_site.py), which fails the deploy if `concepts.json` is malformed or declares an output file that isn't there, so a typo can't silently blank the nav. Run that check locally before pushing:
+
+```bash
+python3 .github/scripts/check_site.py
+```
+
+You can also re-publish by hand from the **Actions** tab (**Deploy site to GitHub Pages** → *Run workflow*).
+
+*Pages source: Settings → Pages → Source = **GitHub Actions** (already set).*
