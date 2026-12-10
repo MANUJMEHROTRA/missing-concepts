@@ -1,0 +1,24 @@
+{
+  "site": {
+    "title": "DL / LLM Interview Revision",
+    "user": "manujmehrotra",
+    "repo": "missing-concepts"
+  },
+  "concepts": [
+    {
+      "id": "01",
+      "title": "Speculative Decoding",
+      "folder": "01-speculative-decoding",
+      "bullets": [
+        "Draft k tokens cheaply, verify them in one target forward pass, keep the longest correct prefix — output distribution is unchanged.",
+        "n-gram → draft model → Medusa heads → EAGLE-3 (feature-level, SOTA); speedup collapses as batch size grows."
+      ],
+      "outputs": {
+        "page": true,
+        "md": true,
+        "nb": true
+      },
+      "notebook": "speculative_decoding.ipynb"
+    }
+  ]
+}

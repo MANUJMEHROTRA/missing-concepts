@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DL / LLM Interview Revision</title>
+<meta name="description" content="Minimal revision notes on Deep Learning and Language Model internals — one folder per concept, with interactive pages, markdown notes and runnable notebooks.">
+<link rel="stylesheet" href="assets/docs.css">
+</head>
+<body data-root=".">
+
+<header class="site-header">
+  <a class="home" href="./">DL / LLM Interview Revision</a>
+  <span class="spacer"></span>
+  <nav class="hlinks">
+    <a href="https://github.com/manujmehrotra/missing-concepts" target="_blank" rel="noopener">GitHub ↗</a>
+  </nav>
+</header>
+
+<div class="landing">
+  <h1>Missing Concepts</h1>
+  <p class="lede">Deep Learning / Language Model internals, one folder per concept. Notes, not a course — charts, tables and live parameters instead of prose. Each concept answers the same ten questions, so revision is always the same shape.</p>
+
+  <div class="cards" id="cardGrid">
+    <article class="card">
+      <p class="num">01</p>
+      <h2>Speculative Decoding</h2>
+      <ul>
+        <li>Draft <em>k</em> tokens cheaply, verify them in one target forward pass, keep the longest correct prefix — output distribution provably unchanged.</li>
+        <li>n-gram → draft model → Medusa heads → EAGLE-3 → DFlash; speedup collapses as batch size grows.</li>
+      </ul>
+      <div class="links">
+        <a href="01-speculative-decoding/">Page</a>
+        <a href="01-speculative-decoding/README.md">Notes</a>
+        <a href="01-speculative-decoding/speculative_decoding.ipynb">Notebook</a>
+      </div>
+    </article>
+  </div>
+
+  <p style="margin-top:40px;font-size:13px;color:var(--text-secondary)">
+    Every concept follows the same spine: TL;DR → motivation with a concrete number → mechanism →
+    production code → how it combines with other techniques → when it's worth it →
+    limitations → alternatives → interview Q&amp;A → cheat sheet.
+  </p>
+</div>
+
+<script src="assets/docs.js"></script>
+<script>
+/* The card grid above is the static fallback. If concepts.json has more entries
+   than are hard-coded here, rebuild the grid from the manifest so the landing
+   page never goes stale. */
+(function () {
+  "use strict";
+  fetch("concepts.json", { cache: "no-cache" })
+    .then((r) => (r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status))))
+    .then((data) => {
+      const list = (Array.isArray(data) ? data : data.concepts || [])
+        .slice()
+        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      const grid = document.getElementById("cardGrid");
+      if (!grid || list.length <= grid.children.length) return;   // nothing new
+
+      const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+      }[c]));
+
+      grid.innerHTML = list.map((c) => {
+        const o = c.outputs || {};
+        const nb = c.notebook || "index.ipynb";
+        const link = (on, href, label) =>
+          on ? '<a href="' + href + '">' + label + "</a>"
+             : '<span class="off">' + label + "</span>";
+        return (
+          '<article class="card">' +
+          '<p class="num">' + esc(c.id) + "</p>" +
+          "<h2>" + esc(c.title) + "</h2>" +
+          "<ul>" + (c.bullets || []).map((b) => "<li>" + esc(b) + "</li>").join("") + "</ul>" +
+          '<div class="links">' +
+            link(o.page, c.folder + "/", "Page") +
+            link(o.md, c.folder + "/README.md", "Notes") +
+            link(o.nb, c.folder + "/" + nb, "Notebook") +
+          "</div></article>"
+        );
+      }).join("");
+    })
+    .catch((e) => console.info("[landing] using static cards:", e.message));
+})();
+</script>
+</body>
+</html>
