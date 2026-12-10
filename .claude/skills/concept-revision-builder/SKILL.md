@@ -103,10 +103,19 @@ Use the same spine and headings. Use Mermaid for diagrams, `$$` for math, tables
  
 ---
  
-## Step 6 — Update the indexes (every time)
+## Step 6 — Update the indexes (EVERY time, no exceptions)
+
+**The root `README.md` is the repo's front door. Updating it is not optional and not a
+follow-up task — a concept that isn't in that table does not exist.** Do this in the same
+turn as building the concept, before you reply, even when the user only asked for one
+output, even when you are only *editing* an existing concept, and even when the user never
+mentioned the README.
+
+Update all three, in this order:
+
 1. **`concepts.json`**: add or update the entry. The left nav and the landing page both read from it.
 2. **Root `index.html`**: a minimal card grid with one card per concept: the title, 1–2 bullets, and Page / Notes / Notebook links.
-3. **Root `README.md`**: one table, sorted by number:
+3. **Root `README.md`**: the index table, sorted by number:
  
 ```markdown
 # DL / LLM Interview Revision
@@ -117,12 +126,31 @@ Use the same spine and headings. Use Mermaid for diagrams, `$$` for math, tables
 | 01 | Tensor Parallelism | • Splits weight matrices across GPUs within a node<br>• Combined with PP/DP/CP; used for ~13B+ models | [Open ↗](https://<user>.github.io/<repo>/01-tensor-parallelism/) | [md](01-tensor-parallelism/README.md) | [ipynb](01-tensor-parallelism/tensor_parallelism.ipynb) |
 ```
 - 1–2 bullets per row. Every link must be clickable. Use `—` for outputs that weren't built.
-- Keep this footer: *Enable Pages: Settings → Pages → Deploy from branch → main / (root).*
- 
+- The bullets must match the concept's own TL;DR. If you revise a concept's TL;DR, revise its README row in the same edit — a stale row is worse than a missing one.
+- Keep the **Publishing** section describing how the site deploys. In this repo that is
+  `.github/workflows/pages.yml` on every push to `main` (Pages source = *GitHub Actions*),
+  **not** "Deploy from branch". If the repo has no workflow yet, say so instead of
+  documenting a mechanism that isn't there.
+
+Two READMEs exist and both matter — don't confuse them:
+
+| File | Role | Updated when |
+|---|---|---|
+| Root `README.md` | repo index: one table row per concept | **every** run, always |
+| `<NN-concept>/README.md` | the concept's own Markdown notes (option 2) | when option 2 was picked, or when its content changes |
+
 ## Step 7 — Verify
 - Open the page with a headless browser: no console errors, both sidebars render, the TOC scroll-spy works, and the charts and sliders update.
 - All relative links resolve. The notebook passes `nbformat.validate`.
 - Every hardware, version and scale claim was checked by a web search.
+- **Re-read the root `README.md` and confirm the concept has a row, the number and folder
+  match `concepts.json`, and all three links resolve.** Check it against `concepts.json`
+  programmatically rather than by eye — one row per entry, same ids, same folders.
+- Every number you publish was computed, not recalled, and the page, the notes and the
+  notebook all quote the *same* run. If the notebook is the source of a table, the table
+  must be reproducible by running the notebook.
  
 ## Step 8 — Finish
-Reply in 2–4 lines: the folder, which outputs were built, the github.io URL, and anything left unchecked. Don't commit or push unless the user asks.
+Reply in 2–4 lines: the folder, which outputs were built, the github.io URL, **that the root
+`README.md`, `index.html` and `concepts.json` were updated**, and anything left unchecked.
+Don't commit or push unless the user asks.

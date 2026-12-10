@@ -18,7 +18,7 @@
 - **In W8A8, essentially all the error is on the activation side.** Measured on a real Qwen2.5 layer:
   INT8 weights alone cost 0.0086 relative output error; adding INT8 activations costs **7× more**.
 - **Measure GPTQ out of sample or you will believe a fantasy.** Scored on its own calibration
-  activations GPTQ + `act_order` looks **48×** better than round-to-nearest; held-out it is **2.13×**
+  activations GPTQ + `act_order` looks **46.6×** better than round-to-nearest; held-out it is **2.13×**
   better — statistically tied with AWQ, which costs a fraction as much to produce. Most of its
   apparent edge is calibration-set fit.
 - **On A100 and A10 there is no FP8 compute** — they are Ampere. An FP8 checkpoint loads and silently
@@ -219,7 +219,7 @@ Two separate lessons:
 1. Every error-aware method has **higher weight error** than plain rounding and **lower output error**.
    AWQ has the worst weights of all (0.1460) and the second-best held-out output. Weight MSE is the
    wrong yardstick — it would make you pick RTN.
-2. GPTQ + `act_order`'s in-sample output error is **48× lower** than RTN's; held-out it is **2.13×**
+2. GPTQ + `act_order`'s in-sample output error is **46.6× lower** than RTN's; held-out it is **2.13×**
    lower. It degrades **22.9×** off-calibration against **1.4×** for AWQ. **GPTQ is fitting $X$, not
    the layer.** On this layer that still leaves it level with AWQ; on others AWQ comes out ahead. That
    is why calibration-set size and diversity are the knobs that matter, and the honest explanation for
@@ -478,7 +478,9 @@ not.
 ### How much accuracy do you actually lose?
 
 Measured here on **Qwen2.5-1.5B-Instruct**, all 196 block linears fake-quantised in place with plain
-**round-to-nearest**, perplexity on 8 × 1024 tokens of wikitext-2 test:
+**round-to-nearest**, perplexity on 8 × 1024 tokens of wikitext-2 test. §7 of
+[the notebook](quantization.ipynb) recomputes this table; run it on CPU and you get these digits
+exactly, on a GPU the model runs in bf16/fp16 and the absolute values shift by under 1%:
 
 | Scheme | b_eff | Perplexity | × baseline |
 |---|---|---|---|
@@ -488,7 +490,7 @@ Measured here on **Qwen2.5-1.5B-Instruct**, all 196 block linears fake-quantised
 | INT4 g128 | 4.156 | 14.043 | 1.126 |
 | INT4 g32 | 4.625 | 13.469 | 1.080 |
 | INT3 g128 | 3.156 | 34.123 | 2.735 |
-| INT2 g128 | 2.156 | 1 830 630 | 146 737 |
+| INT2 g128 | 2.156 | 1 830 642 | 146 738 |
 
 Four things worth taking from this sweep:
 
@@ -496,9 +498,9 @@ Four things worth taking from this sweep:
 - **Grouping is what makes 4-bit viable at all**: per-tensor INT4 costs +61%, g128 only +12.6%.
 - **INT2 does not degrade, it collapses** — six figures. The cliff is just below ~3.5 effective bits,
   which is why INT3 and below need QAT rather than better rounding.
-- **g32 really does beat g128 here** (+8.0% vs +12.6%), which contradicts the usual "it's within
-  noise" claim — on a model this small, with naive rounding, the extra 0.47 bit buys a measurable 4
-  points of perplexity. The reason g128 remains the default is that the gap narrows once you use
+- **g32 really does beat g128 here** (+8.0% vs +12.6% over baseline), which contradicts the usual
+  "it's within noise" claim — on a model this small, with naive rounding, the extra 0.47 bit/weight
+  buys 0.57 perplexity points, **4.1% lower** than g128. The reason g128 remains the default is that the gap narrows once you use
   GPTQ/AWQ instead of RTN and move to 8B+ models, while the memory cost stays real (4 GB on a 70B).
 
 > **Calibrate your expectations.** +12.6% perplexity for INT4 g128 looks far worse than the "~99.4%
@@ -535,7 +537,7 @@ synchronous serving, W8A8 for continuous batching — is exactly the roofline cr
 | **MoE** | Cut active FLOPs rather than bytes per weight | Total memory goes *up*; routing adds latency variance |
 | **Speculative decoding** | Latency-bound decode, small batch — same regime as W4A16 | Overlapping win, not additive; collapses at high batch (concept 01) |
 | **KV quantisation** | Long context, concurrency-bound | Does nothing for weights or single-stream latency |
-| **GPTQ vs AWQ** | GPTQ with diverse calibration data; AWQ when it is thin or you want speed | Held-out, within a few percent of each other (GPTQ+`act_order` 2.13× vs AWQ 2.08× over RTN) despite GPTQ's in-sample score looking 48× better |
+| **GPTQ vs AWQ** | GPTQ with diverse calibration data; AWQ when it is thin or you want speed | Held-out, within a few percent of each other (GPTQ+`act_order` 2.13× vs AWQ 2.08× over RTN) despite GPTQ's in-sample score looking 46.6× better |
 
 ### Which library, as of December 2026
 
@@ -597,7 +599,7 @@ on a real Qwen2.5 projection its weight error is 1.16× worse than RTN while its
 <summary>How would you tell whether a quantisation recipe is actually working?</summary>
 
 Not on the calibration set. GPTQ least-squares against the calibration activations, so an in-sample
-output error is close to meaningless — measured on a real Qwen2.5 layer GPTQ+`act_order` reads 48× better than RTN
+output error is close to meaningless — measured on a real Qwen2.5 layer GPTQ+`act_order` reads 46.6× better than RTN
 in sample and 2.13× better held-out — a 22.9× degradation off-calibration. AWQ, which fits one scalar,
 degrades only 1.4×. So: evaluate on held-out data in the domain you will serve, use downstream task
 metrics rather than proxy loss, and treat calibration-set size and diversity as the real
@@ -675,7 +677,7 @@ for QAT only if 4-bit genuinely fails your evals.
 | $b_{\text{eff}} = b + (b_s+b_z)/g$ | g128 asymmetric INT4 is **4.156** bits — and real compression is lower still, because embeddings stay 16-bit |
 | Scales are set by the **group maximum** | Weights: per-channel/per-group is free. Activations: outliers up to 62× the median and no offline scale → SmoothQuant or per-token dynamic |
 | In W8A8 the error is **all on the activation side** | INT8 weights alone: 0.0086. Add INT8 activations: 0.0632 — 7× worse |
-| **GPTQ/AWQ optimise output error**, and must be measured **held-out** | In-sample GPTQ+`act_order` looks 48× better than RTN; held-out, 2.13× — level with far-cheaper AWQ. Weight MSE is the wrong yardstick and in-sample output error is a trap |
+| **GPTQ/AWQ optimise output error**, and must be measured **held-out** | In-sample GPTQ+`act_order` looks 46.6× better than RTN; held-out, 2.13× — level with far-cheaper AWQ. Weight MSE is the wrong yardstick and in-sample output error is a trap |
 | **FP8 compute needs Ada / Hopper / Blackwell** | Ampere (A100, A10) has INT8 tensor cores only — an FP8 checkpoint there quietly becomes W8A16 |
 | Exclude `lm_head`; quantise the KV cache separately | Head error lands straight in the logits; KV is a different flag (`--kv-cache-dtype fp8`) and a different win |
 

@@ -39,7 +39,7 @@
       <li><strong>Decode is memory-bound, so weight-only INT4 (W4A16) is a ~3.5× win — at small batch.</strong> Prefill is compute-bound, where W4A16 buys <em>nothing</em>: the GEMM still runs in 16-bit. To cut FLOPs you need <strong>W8A8</strong> (FP8 or INT8), where the tensor cores themselves run at 8 bits.</li>
       <li>Accuracy is decided by <strong>what shares a scale</strong>. Weights are static, so per-channel or per-group-of-128 scales are cheap and 4-bit weights lose almost nothing. Activations are produced at run time and have <strong>persistent outlier channels</strong> tens of times the median — which is why W8A8 needs SmoothQuant and W4A16 does not.</li>
       <li>GPTQ and AWQ make the <em>weights</em> deliberately worse to make the <em>layer output</em> better. Measured on a real Qwen2.5 projection, GPTQ's weight error is 1.16× worse than round-to-nearest while its held-out output error is 1.8× <em>better</em>. Any method that minimises <span class="katex-inline">\(\lVert W-\hat W\rVert\)</span> instead of <span class="katex-inline">\(\lVert XW^\top-X\hat W^\top\rVert\)</span> is solving the wrong problem.</li>
-      <li><strong>Measure GPTQ out of sample or you will believe a fantasy.</strong> Scored on its own calibration activations GPTQ+<code>act_order</code> looks <strong>48× better</strong> than round-to-nearest; on held-out activations it is <strong>2.1×</strong> better — statistically tied with AWQ, which cost a fraction as much to produce. Most of GPTQ's apparent edge is fitting the calibration set, which is why calibration choice matters and why published GPTQ-vs-AWQ scores land so close.</li>
+      <li><strong>Measure GPTQ out of sample or you will believe a fantasy.</strong> Scored on its own calibration activations GPTQ+<code>act_order</code> looks <strong>46.6× better</strong> than round-to-nearest; on held-out activations it is <strong>2.1×</strong> better — statistically tied with AWQ, which cost a fraction as much to produce. Most of GPTQ's apparent edge is fitting the calibration set, which is why calibration choice matters and why published GPTQ-vs-AWQ scores land so close.</li>
       <li><strong>On A100 and A10 there is no FP8 compute</strong> — they are Ampere. An FP8 checkpoint still loads, but vLLM silently runs it as W8A16: you keep the memory saving and lose the speedup. FP8 W8A8 needs Ada, Hopper or Blackwell.</li>
     </ul>
 
@@ -367,7 +367,7 @@
     </div>
     <p class="chart-cap">Relative Frobenius error, 512 calibration tokens; held-out activations come from text in an unrelated domain. Reproduced exactly by <a href="quantization.ipynb">the notebook</a>.</p>
 
-    <p class="note"><strong>Read that table twice.</strong> Two separate lessons sit in it. First, every error-aware method has <em>higher weight error</em> than plain rounding and <em>lower output error</em> — AWQ has the worst weights of all (0.1460) and the second-best held-out output. Weight MSE is the wrong yardstick. Second, and more dangerous: GPTQ + <code>act_order</code>'s in-sample output error is <strong>48× lower</strong> than RTN's, but held-out it is only <strong>2.13×</strong> lower — it degrades <strong>22.9×</strong> once it leaves the calibration set, against <strong>1.4×</strong> for AWQ. GPTQ is fitting <span class="katex-inline">\(X\)</span>, not the layer. On this layer that still leaves it roughly tied with AWQ; on others AWQ comes out ahead. That is why calibration-set size and diversity are the knobs that actually matter, and the honest explanation for why GPTQ and AWQ land statistically tied in published perplexity comparisons despite GPTQ's far more elaborate machinery.</p>
+    <p class="note"><strong>Read that table twice.</strong> Two separate lessons sit in it. First, every error-aware method has <em>higher weight error</em> than plain rounding and <em>lower output error</em> — AWQ has the worst weights of all (0.1460) and the second-best held-out output. Weight MSE is the wrong yardstick. Second, and more dangerous: GPTQ + <code>act_order</code>'s in-sample output error is <strong>46.6× lower</strong> than RTN's, but held-out it is only <strong>2.13×</strong> lower — it degrades <strong>22.9×</strong> once it leaves the calibration set, against <strong>1.4×</strong> for AWQ. GPTQ is fitting <span class="katex-inline">\(X\)</span>, not the layer. On this layer that still leaves it roughly tied with AWQ; on others AWQ comes out ahead. That is why calibration-set size and diversity are the knobs that actually matter, and the honest explanation for why GPTQ and AWQ land statistically tied in published perplexity comparisons despite GPTQ's far more elaborate machinery.</p>
 
     <p class="chart-cap">The magnitudes are layer-dependent — on <code>layers.13.mlp.down_proj</code> the same experiment gives RTN 0.0891 held-out, AWQ 1.11× and GPTQ+<code>act_order</code> 1.19× — but the <em>pattern</em> is not: GPTQ's in-sample score always flatters it by roughly an order of magnitude, and AWQ's barely moves.</p>
 
@@ -701,7 +701,7 @@ class QuantLinear(nn.Module):
 
     <h3 id="accuracy">How much accuracy do you actually lose?</h3>
 
-    <p>Measured here: all 196 block linears of <strong>Qwen2.5-1.5B-Instruct</strong> fake-quantised with plain <strong>round-to-nearest</strong>, perplexity on 8 × 1024 tokens of wikitext-2 test.</p>
+    <p>Measured here: all 196 block linears of <strong>Qwen2.5-1.5B-Instruct</strong> fake-quantised with plain <strong>round-to-nearest</strong>, perplexity on 8 × 1024 tokens of wikitext-2 test. §7 of the <a href="quantization.ipynb">notebook</a> recomputes this table — on CPU it reproduces these digits exactly; on a GPU the model runs in bf16/fp16 and the absolute values move by under 1%.</p>
 
     <div class="table-wrap">
       <table>
@@ -713,7 +713,7 @@ class QuantLinear(nn.Module):
           <tr><td>INT4 g128</td><td class="num">4.156</td><td class="num">14.043</td><td class="num">1.126</td></tr>
           <tr><td>INT4 g32</td><td class="num">4.625</td><td class="num">13.469</td><td class="num">1.080</td></tr>
           <tr><td>INT3 g128</td><td class="num">3.156</td><td class="num">34.123</td><td class="num">2.735</td></tr>
-          <tr><td>INT2 g128</td><td class="num">2.156</td><td class="num">1 830 630</td><td class="num">146 737</td></tr>
+          <tr><td>INT2 g128</td><td class="num">2.156</td><td class="num">1 830 642</td><td class="num">146 738</td></tr>
         </tbody>
       </table>
     </div>
@@ -749,7 +749,7 @@ class QuantLinear(nn.Module):
           <tr><td><strong>MoE</strong></td><td>Cut active FLOPs rather than bytes per weight</td><td>Total memory goes <em>up</em>; routing adds latency variance</td></tr>
           <tr><td><strong>Speculative decoding</strong></td><td>Latency-bound decode, batch small — same regime as W4A16</td><td>Overlapping win, not additive; collapses at high batch (concept 01)</td></tr>
           <tr><td><strong>KV quantisation</strong></td><td>Long context, concurrency-bound</td><td>Does nothing for weights or single-stream latency</td></tr>
-          <tr><td><strong>GPTQ vs AWQ</strong></td><td>GPTQ when you can afford the Hessian pass and have diverse calibration data; AWQ when you want it fast, or when calibration data is thin</td><td>Both emit grouped INT4. Held-out output error on a real layer puts them within a few percent of each other (GPTQ+act_order 2.13× vs AWQ 2.08× over RTN), despite GPTQ's in-sample score looking 48× better — GPTQ's extra machinery mostly buys calibration-set fit, so its advantage depends on calibration quality in a way AWQ's does not</td></tr>
+          <tr><td><strong>GPTQ vs AWQ</strong></td><td>GPTQ when you can afford the Hessian pass and have diverse calibration data; AWQ when you want it fast, or when calibration data is thin</td><td>Both emit grouped INT4. Held-out output error on a real layer puts them within a few percent of each other (GPTQ+act_order 2.13× vs AWQ 2.08× over RTN), despite GPTQ's in-sample score looking 46.6× better — GPTQ's extra machinery mostly buys calibration-set fit, so its advantage depends on calibration quality in a way AWQ's does not</td></tr>
         </tbody>
       </table>
     </div>
@@ -796,7 +796,7 @@ class QuantLinear(nn.Module):
 
     <details>
       <summary>How would you tell whether a quantisation recipe is actually working?</summary>
-      <p>Not on the calibration set. GPTQ least-squares against the calibration activations, so an in-sample output error is close to meaningless — measured on a real Qwen2.5 layer GPTQ+<code>act_order</code> reads 48× better than round-to-nearest in sample and 2.1× better held-out — a 22.9× degradation off-calibration. AWQ, which fits one scalar, degrades only 1.4×. So: evaluate on held-out data in the domain you will actually serve, use downstream task metrics rather than proxy loss, and treat the calibration set's size and diversity as the real hyperparameters. This is also the honest explanation for why GPTQ and AWQ tie in published perplexity tables.</p>
+      <p>Not on the calibration set. GPTQ least-squares against the calibration activations, so an in-sample output error is close to meaningless — measured on a real Qwen2.5 layer GPTQ+<code>act_order</code> reads 46.6× better than round-to-nearest in sample and 2.1× better held-out — a 22.9× degradation off-calibration. AWQ, which fits one scalar, degrades only 1.4×. So: evaluate on held-out data in the domain you will actually serve, use downstream task metrics rather than proxy loss, and treat the calibration set's size and diversity as the real hyperparameters. This is also the honest explanation for why GPTQ and AWQ tie in published perplexity tables.</p>
     </details>
 
     <details>
