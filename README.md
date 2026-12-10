@@ -7,6 +7,7 @@ Deep Learning / Language Model internals, one folder per concept. **Notes, not a
 | # | Concept | What it covers | Page | Notes | Notebook |
 |---|---|---|---|---|---|
 | 01 | Speculative Decoding | • Draft *k* tokens cheaply, verify them in one target forward pass, keep the longest correct prefix — output distribution provably unchanged<br>• n-gram → draft model → Medusa → EAGLE-3 → DFlash; a latency win at batch 1 that collapses past ~batch 32 | [Open ↗](https://manujmehrotra.github.io/missing-concepts/01-speculative-decoding/) | [md](01-speculative-decoding/README.md) | [ipynb](01-speculative-decoding/speculative_decoding.ipynb) |
+| 02 | Inference Metrics &amp; Roofline | • Beyond TTFT/ITL: arithmetic intensity vs ridge point decides everything — MFU for prefill, MBU for decode, goodput for the SLO<br>• Pen-and-paper floors for any model, why `nvidia-smi` lies, and measurement on NVIDIA / AMD / Intel / TPU / Trainium | [Open ↗](https://manujmehrotra.github.io/missing-concepts/02-inference-metrics-roofline/) | [md](02-inference-metrics-roofline/README.md) | [ipynb](02-inference-metrics-roofline/inference_metrics.ipynb) |
 
 ## The spine
 

@@ -19,6 +19,21 @@
         "nb": true
       },
       "notebook": "speculative_decoding.ipynb"
+    },
+    {
+      "id": "02",
+      "title": "Inference Metrics & Roofline",
+      "folder": "02-inference-metrics-roofline",
+      "bullets": [
+        "Beyond TTFT/ITL: arithmetic intensity vs ridge point decides everything — MFU for prefill, MBU for decode, goodput for the SLO.",
+        "Pen-and-paper floors for any model, why nvidia-smi lies, and measurement on NVIDIA / AMD / Intel / TPU / Trainium."
+      ],
+      "outputs": {
+        "page": true,
+        "md": true,
+        "nb": true
+      },
+      "notebook": "inference_metrics.ipynb"
     }
   ]
 }

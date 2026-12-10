@@ -1,0 +1,1008 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inference Metrics &amp; Roofline — DL / LLM Interview Revision</title>
+<meta name="description" content="LLM inference KPIs beyond TTFT and ITL: MFU, MBU, goodput, arithmetic intensity and the roofline. How they're measured on NVIDIA, AMD, Intel, TPU and Trainium, with pen-and-paper estimation and the expected gain from FlashAttention and fused kernels.">
+<link rel="stylesheet" href="../assets/docs.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" integrity="sha384-nB0miv6/jRmo5UMMR1wu3Gz6NLsoTkbqJghGIsx//Rlm+ZU03BU6SQNC66uf4l5+" crossorigin="anonymous">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css" media="(prefers-color-scheme: light)">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css" media="(prefers-color-scheme: dark)">
+</head>
+<body data-root=".." data-concept="02-inference-metrics-roofline">
+
+<header class="site-header">
+  <button id="navToggle" type="button" aria-label="Toggle concept navigation">☰</button>
+  <a class="home" href="../">← Home</a>
+  <span class="spacer"></span>
+  <nav class="hlinks">
+    <a href="README.md">Notes (md)</a>
+    <a href="inference_metrics.ipynb">Notebook</a>
+    <a href="https://colab.research.google.com/github/manujmehrotra/missing-concepts/blob/main/02-inference-metrics-roofline/inference_metrics.ipynb" target="_blank" rel="noopener">Colab ↗</a>
+  </nav>
+</header>
+
+<div class="shell">
+  <aside class="sidebar">
+    <p class="sidebar-title">Concepts</p>
+    <nav id="conceptNav"></nav>
+  </aside>
+
+  <main>
+    <h1>Inference Metrics &amp; the Roofline</h1>
+    <p class="lede">TTFT and ITL are the <em>symptoms</em>. The roofline tells you which wall you hit and what the floor actually is — so you know whether a number is bad, or already optimal.</p>
+
+    <!-- ========== 1 ========== -->
+    <h2 id="tldr">1 · TL;DR</h2>
+    <ul>
+      <li>Every inference KPI reduces to one question: <strong>is this kernel memory-bound or compute-bound?</strong> Compare <strong>arithmetic intensity</strong> (FLOP per byte moved) to the GPU's <strong>ridge point</strong> (peak FLOP/s ÷ peak GB/s). Below it you're memory-bound; above it, compute-bound.</li>
+      <li>Report <strong>MFU</strong> (compute efficiency) for prefill and <strong>MBU</strong> (bandwidth efficiency) for decode. Quoting MFU on decode makes a perfectly-tuned server look 5%-efficient. <code>nvidia-smi</code> "GPU utilization" measures <em>neither</em> — it's a duty cycle that reads 100% while the SMs idle.</li>
+      <li>Decode's intensity ceiling is <strong>2N ÷ KV-bytes-per-request</strong>. Past ~4k context that's below every GPU's ridge, so <strong>no batch size</strong> makes you compute-bound — which is exactly why FlashAttention (traffic) beats fused GEMMs (FLOPs) for long-context decode.</li>
+    </ul>
+
+    <!-- ========== 2 ========== -->
+    <h2 id="motivation">2 · Motivation — what led to this</h2>
+
+    <p>A team reports "GPU utilization is 95%, we're out of capacity, buy more H100s." The <code>nvidia-smi</code> number is real. It is also almost meaningless: <strong><code>GPU_UTIL</code> is the fraction of time <em>at least one</em> kernel was resident</strong> — a single tiny kernel pins it at 100%.</p>
+
+    <figure>
+      <div class="svg-wrap">
+        <svg viewBox="0 0 700 212" role="img" aria-labelledby="figUt">
+          <title id="figUt">Four utilization metrics for the same decode workload: GPU_UTIL reads 100% while tensor cores are nearly idle.</title>
+          <text x="0" y="14" font-size="11.5" font-weight="700" fill="var(--text-primary)" font-family="system-ui">Same decode workload, four "utilization" numbers</text>
+
+          <g font-family="system-ui" font-size="11">
+            <text x="0" y="46" fill="var(--text-secondary)">DCGM_FI_DEV_GPU_UTIL</text>
+            <rect x="210" y="34" width="360" height="17" rx="3" fill="var(--gridline)"/>
+            <rect x="210" y="34" width="360" height="17" rx="3" fill="var(--critical)"/>
+            <text x="580" y="47" fill="var(--critical)" font-weight="700">100%</text>
+
+            <text x="0" y="76" fill="var(--text-secondary)">..PROF_SM_ACTIVE</text>
+            <rect x="210" y="64" width="360" height="17" rx="3" fill="var(--gridline)"/>
+            <rect x="210" y="64" width="64.8" height="17" rx="3" fill="var(--series-2)"/>
+            <text x="580" y="77" fill="var(--text-secondary)" font-weight="700">18%</text>
+
+            <text x="0" y="106" fill="var(--text-secondary)">..PROF_SM_OCCUPANCY</text>
+            <rect x="210" y="94" width="360" height="17" rx="3" fill="var(--gridline)"/>
+            <rect x="210" y="94" width="39.6" height="17" rx="3" fill="var(--series-2)"/>
+            <text x="580" y="107" fill="var(--text-secondary)" font-weight="700">11%</text>
+
+            <text x="0" y="136" fill="var(--text-secondary)">..PROF_PIPE_TENSOR_ACTIVE</text>
+            <rect x="210" y="124" width="360" height="17" rx="3" fill="var(--gridline)"/>
+            <rect x="210" y="124" width="10.8" height="17" rx="3" fill="var(--series-1)"/>
+            <text x="580" y="137" fill="var(--series-1)" font-weight="700">3%</text>
+          </g>
+
+          <text x="0" y="170" font-size="11" fill="var(--text-secondary)" font-family="system-ui">Only the last row answers "am I doing matmul work?". An SM counts as ACTIVE even when every warp on it</text>
+          <text x="0" y="186" font-size="11" fill="var(--text-secondary)" font-family="system-ui">is stalled waiting on HBM — which, during decode, is nearly all of the time.</text>
+          <text x="0" y="206" font-size="10.5" fill="var(--text-secondary)" font-family="system-ui" font-style="italic">Illustrative shape of the pathology; the exact values depend on the workload. Measure your own.</text>
+        </svg>
+      </div>
+      <figcaption><strong>Figure 1.</strong> Breadth (<em>are SMs busy?</em>) is not depth (<em>are their warps doing work?</em>) is not <em>useful</em> work (<em>tensor pipes</em>). Alert on tensor activity, not <code>GPU_UTIL</code>.</figcaption>
+    </figure>
+
+    <div class="note warn">
+      <span class="tag">Self-reported numbers drift too</span>
+      A fleet study found a 288-GPU MoE job <strong>reporting 54.27% MFU</strong> that measured <strong>25.58%</strong> against hardware counters — it looked like one of the fleet's best workloads and was roughly half as good as claimed. If MFU comes from your own training-loop arithmetic rather than counters, treat it as a hypothesis.
+    </div>
+
+    <p>So you need a model that says what the number <em>should</em> be. That model is the roofline.</p>
+
+    <!-- ========== 3 ========== -->
+    <h2 id="roofline">3 · How it solves it — the roofline</h2>
+
+    <p>Any kernel moves <span class="katex-inline">\(Q\)</span> bytes and does <span class="katex-inline">\(W\)</span> FLOPs. Its <strong>arithmetic intensity</strong> is</p>
+
+    $$ I = \frac{W}{Q} \quad\left[\frac{\text{FLOP}}{\text{byte}}\right] $$
+
+    <p>With peak compute <span class="katex-inline">\(\pi\)</span> (FLOP/s) and peak bandwidth <span class="katex-inline">\(\beta\)</span> (byte/s), the fastest it can possibly run is</p>
+
+    $$ P_{\max}(I) = \min\big(\pi,\; \beta \cdot I\big) $$
+
+    <p>The two regimes meet at the <strong>ridge point</strong> <span class="katex-inline">\(I^{*} = \pi/\beta\)</span>:</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>GPU</th><th class="num">β (HBM)</th><th class="num">π (dense bf16)</th><th class="num">Ridge I*</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td>T4</td><td class="num">320 GB/s</td><td class="num">65 TFLOP/s</td><td class="num">203 FLOP/B</td><td rowspan="4" style="vertical-align:middle">A kernel must do this many FLOPs <em>per byte</em> just to stop being memory-bound.</td></tr>
+          <tr><td>A10</td><td class="num">600 GB/s</td><td class="num">125 TFLOP/s</td><td class="num">208 FLOP/B</td></tr>
+          <tr><td>A100 80GB SXM</td><td class="num">2039 GB/s</td><td class="num">312 TFLOP/s</td><td class="num">153 FLOP/B</td></tr>
+          <tr><td>H100 SXM</td><td class="num">3350 GB/s</td><td class="num">989 TFLOP/s</td><td class="num">295 FLOP/B</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Now place prefill and decode on it. You know these two phases; here is where they <em>land</em>:</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Phase</th><th>FLOPs per step</th><th>Bytes per step</th><th class="num">Intensity</th><th>Regime</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Prefill</strong></td><td><span class="katex-inline">\(2NS + 4LS^2h\)</span></td><td><span class="katex-inline">\(2N + \text{KV}\)</span></td><td class="num">~10³–10⁴</td><td>compute-bound ✔</td></tr>
+          <tr><td><strong>Decode</strong></td><td><span class="katex-inline">\(2NB + 4LSBh\)</span></td><td><span class="katex-inline">\(2N + B\cdot\text{KV}\)</span></td><td class="num">~1 at B=1</td><td>memory-bound ✘</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p><span class="katex-inline">\(N\)</span> = params, <span class="katex-inline">\(S\)</span> = context, <span class="katex-inline">\(L\)</span> = layers, <span class="katex-inline">\(h\)</span> = hidden, <span class="katex-inline">\(B\)</span> = batch. The whole asymmetry is that prefill multiplies FLOPs by <span class="katex-inline">\(S\)</span> while reading the weights <strong>once</strong>; decode reads the same weights for <strong>one</strong> token.</p>
+
+    <h3 id="ceiling">The ceiling nobody mentions</h3>
+
+    <p>"Just raise the batch size" is the standard answer. It has a hard limit. As <span class="katex-inline">\(B \to \infty\)</span> the weight term washes out and intensity saturates:</p>
+
+    $$ I_{\text{decode}}(B) = \frac{2NB}{2N + B\cdot \text{KV}} \quad\xrightarrow{\;B\to\infty\;}\quad I_{\max} = \frac{2N}{\text{KV}_{\text{per request}}} $$
+
+    <div class="note">
+      <span class="tag">Interview-grade</span>
+      <strong>If <span class="katex-inline">\(2N/\text{KV} < \pi/\beta\)</span>, no batch size will ever make decode compute-bound.</strong> For Llama-3.1-70B that ceiling is 841 FLOP/B at 512 tokens but only <strong>52.6</strong> at 8k — below every ridge point in the table. Long-context decode is permanently memory-bound, and that is a property of the <em>model shape</em>, not your scheduler.
+    </div>
+
+    <!-- ===== interactive ===== -->
+    <div class="panel">
+      <p class="panel-head">Live: put your workload on the roofline</p>
+      <div class="controls">
+        <div class="ctl">
+          <label for="sModel">Model</label>
+          <select id="sModel">
+            <option value="qwen">Qwen2.5-1.5B (28L, h1536, 12Q/2KV)</option>
+            <option value="llama70" selected>Llama-3.1-70B (80L, h8192, 64Q/8KV)</option>
+          </select>
+        </div>
+        <div class="ctl">
+          <label for="sGpu">GPU</label>
+          <select id="sGpu">
+            <option value="T4">T4 — 320 GB/s, 65 TF</option>
+            <option value="A10">A10 — 600 GB/s, 125 TF</option>
+            <option value="A100">A100 80GB — 2039 GB/s, 312 TF</option>
+            <option value="H100" selected>H100 SXM — 3350 GB/s, 989 TF</option>
+          </select>
+        </div>
+        <div class="ctl">
+          <label for="sTP">Tensor parallel <span class="val" id="vTP">4</span></label>
+          <input type="range" id="sTP" min="0" max="3" step="1" value="2">
+        </div>
+        <div class="ctl">
+          <label for="sBatch">Batch <span class="val" id="vBatch">32</span></label>
+          <input type="range" id="sBatch" min="0" max="9" step="1" value="5">
+        </div>
+        <div class="ctl">
+          <label for="sCtx">Context <span class="val" id="vCtx">2048</span></label>
+          <input type="range" id="sCtx" min="7" max="15" step="1" value="11">
+        </div>
+        <div class="ctl">
+          <label for="sEff">Measured ITL ÷ floor <span class="val" id="vEff">1.0×</span></label>
+          <input type="range" id="sEff" min="10" max="50" step="1" value="10">
+        </div>
+        <div class="ctl">
+          <label>Weight precision</label>
+          <div class="seg" id="segDtype">
+            <button type="button" data-wb="2" aria-pressed="true">bf16 (2 B)</button>
+            <button type="button" data-wb="1" aria-pressed="false">fp8/int8 (1 B)</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="tiles">
+        <div class="tile" id="tileBound"><span class="k">Decode is</span><span class="v" id="tBound">—</span><span class="sub" id="tBoundSub">—</span></div>
+        <div class="tile"><span class="k">ITL floor</span><span class="v" id="tITL">—</span><span class="sub" id="tITLsub">per decode step</span></div>
+        <div class="tile"><span class="k">MBU</span><span class="v" id="tMBU">—</span><span class="sub">bandwidth utilisation</span></div>
+        <div class="tile"><span class="k">MFU</span><span class="v" id="tMFU">—</span><span class="sub">FLOPs utilisation</span></div>
+        <div class="tile"><span class="k">Throughput</span><span class="v" id="tTput">—</span><span class="sub">tok/s, all seqs</span></div>
+        <div class="tile" id="tileFit"><span class="k">Memory / GPU</span><span class="v" id="tMem">—</span><span class="sub" id="tMemSub">weights + KV</span></div>
+      </div>
+
+      <div class="legend">
+        <span><i style="background:var(--baseline)"></i>roofline (hardware limit)</span>
+        <span><i style="background:var(--series-1)"></i>prefill</span>
+        <span><i style="background:var(--series-2)"></i>decode</span>
+      </div>
+      <div class="chart-box"><canvas id="chartRoof"></canvas></div>
+      <p class="chart-cap" id="capRoof">Log–log. Computed from the closed forms above, not measured.</p>
+
+      <details class="tableview">
+        <summary>Table view</summary>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Phase</th><th class="num">FLOPs/step</th><th class="num">Bytes/step</th><th class="num">Intensity</th><th class="num">Floor</th><th>Bound by</th></tr></thead>
+            <tbody id="tbRoof"></tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+
+    <div class="legend" style="margin-top:28px">
+      <span><i style="background:var(--series-1)"></i>512 tok context</span>
+      <span><i style="background:var(--series-2)"></i>4 096 tok</span>
+      <span><i style="background:var(--series-3)"></i>32 768 tok</span>
+      <span><i style="background:var(--baseline)"></i>ridge point</span>
+    </div>
+    <div class="chart-box" style="height:250px"><canvas id="chartBatch"></canvas></div>
+    <p class="chart-cap" id="capBatch">Decode arithmetic intensity against batch size. Each curve flattens at its own ceiling <span class="katex-inline">\(2N/\text{KV}\)</span>; a curve whose plateau sits under the ridge line can never reach the compute roof.</p>
+    <details class="tableview">
+      <summary>Table view</summary>
+      <div class="table-wrap">
+        <table><thead><tr><th class="num">Batch</th><th class="num">512 tok</th><th class="num">4 096 tok</th><th class="num">32 768 tok</th></tr></thead><tbody id="tbBatch"></tbody></table>
+      </div>
+    </details>
+
+    <h3 id="timeline">Where each metric lives on a request</h3>
+
+    <figure>
+      <div class="svg-wrap">
+        <svg viewBox="0 0 700 276" role="img" aria-labelledby="figTl">
+          <title id="figTl">A request timeline showing queue, prefill and decode, with TTFT, ITL, TPOT and end-to-end latency marked.</title>
+          <defs>
+            <marker id="a2" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
+              <path d="M0,0 L6,3 L0,6 z" fill="var(--text-secondary)"/>
+            </marker>
+            <marker id="a2s" markerWidth="6" markerHeight="6" refX="1" refY="3" orient="auto">
+              <path d="M6,0 L0,3 L6,6 z" fill="var(--text-secondary)"/>
+            </marker>
+          </defs>
+
+          <rect x="0"   y="52" width="96"  height="30" rx="4" fill="var(--gridline)"/>
+          <text x="48"  y="72" font-size="10.5" fill="var(--text-secondary)" text-anchor="middle" font-family="system-ui" font-weight="600">queue</text>
+          <rect x="98"  y="52" width="150" height="30" rx="4" fill="var(--series-1)"/>
+          <text x="173" y="72" font-size="10.5" fill="#fff" text-anchor="middle" font-family="system-ui" font-weight="600">prefill (compute-bound)</text>
+          <g fill="var(--series-2)">
+            <rect x="252" y="52" width="40" height="30" rx="4"/>
+            <rect x="296" y="52" width="40" height="30" rx="4"/>
+            <rect x="340" y="52" width="40" height="30" rx="4"/>
+            <rect x="384" y="52" width="40" height="30" rx="4"/>
+            <rect x="428" y="52" width="40" height="30" rx="4"/>
+            <rect x="472" y="52" width="40" height="30" rx="4"/>
+          </g>
+          <!-- label BELOW the boxes: the gaps between them would chop it up -->
+          <text x="382" y="97" font-size="10.5" fill="var(--series-2)" text-anchor="middle" font-family="system-ui" font-weight="700">decode steps (memory-bound)</text>
+
+          <text x="0" y="42" font-size="10" fill="var(--text-secondary)" font-family="system-ui">request arrives</text>
+          <text x="252" y="42" font-size="10" fill="var(--series-2)" font-family="system-ui" font-weight="700">↓ first token</text>
+
+          <!-- TTFT -->
+          <line x1="0" y1="122" x2="252" y2="122" stroke="var(--text-secondary)" stroke-width="1.2" marker-end="url(#a2)" marker-start="url(#a2s)"/>
+          <text x="126" y="117" font-size="11" fill="var(--text-primary)" text-anchor="middle" font-family="system-ui" font-weight="700">TTFT</text>
+          <text x="126" y="137" font-size="10" fill="var(--text-secondary)" text-anchor="middle" font-family="system-ui">includes QUEUE — the part people forget</text>
+
+          <!-- ITL -->
+          <line x1="292" y1="160" x2="340" y2="160" stroke="var(--text-secondary)" stroke-width="1.2" marker-end="url(#a2)" marker-start="url(#a2s)"/>
+          <text x="316" y="155" font-size="11" fill="var(--text-primary)" text-anchor="middle" font-family="system-ui" font-weight="700">ITL</text>
+          <text x="316" y="175" font-size="10" fill="var(--text-secondary)" text-anchor="middle" font-family="system-ui">one gap</text>
+
+          <!-- TPOT -->
+          <line x1="252" y1="198" x2="512" y2="198" stroke="var(--text-secondary)" stroke-width="1.2" marker-end="url(#a2)" marker-start="url(#a2s)"/>
+          <text x="382" y="193" font-size="11" fill="var(--text-primary)" text-anchor="middle" font-family="system-ui" font-weight="700">TPOT = decode time ÷ tokens</text>
+          <text x="382" y="213" font-size="10" fill="var(--text-secondary)" text-anchor="middle" font-family="system-ui">the MEAN of the ITLs — hides the p99 stall</text>
+
+          <!-- E2E -->
+          <line x1="0" y1="236" x2="512" y2="236" stroke="var(--text-secondary)" stroke-width="1.2" marker-end="url(#a2)" marker-start="url(#a2s)"/>
+          <text x="256" y="231" font-size="11" fill="var(--text-primary)" text-anchor="middle" font-family="system-ui" font-weight="700">end-to-end latency</text>
+
+          <text x="528" y="58" font-size="10" fill="var(--text-secondary)" font-family="system-ui">MFU applies</text>
+          <text x="528" y="72" font-size="10" fill="var(--series-1)" font-family="system-ui" font-weight="700">↑ prefill</text>
+          <text x="528" y="92" font-size="10" fill="var(--text-secondary)" font-family="system-ui">MBU applies</text>
+          <text x="528" y="106" font-size="10" fill="var(--series-2)" font-family="system-ui" font-weight="700">↑ decode</text>
+
+          <text x="0" y="264" font-size="10.5" fill="var(--text-secondary)" font-family="system-ui">Boxes are not to scale: at 2k context a 70B prefill is ~100 ms while each decode step is ~12 ms.</text>
+        </svg>
+      </div>
+      <figcaption><strong>Figure 2.</strong> <strong>ITL</strong> is one inter-token gap; <strong>TPOT</strong> is their mean. Reporting only TPOT hides the stalls that users actually notice — always carry p95/p99 ITL as well.</figcaption>
+    </figure>
+
+    <h3 id="taxonomy">The metric set worth memorising</h3>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Metric</th><th>Definition</th><th>Why it matters</th></tr></thead>
+        <tbody>
+          <tr><td><strong>TTFT</strong></td><td>arrival → first token</td><td>Perceived responsiveness. <em>Includes queueing</em>, so it degrades under load before anything else does.</td></tr>
+          <tr><td><strong>ITL</strong></td><td>gap between consecutive tokens</td><td>Smoothness. Carry <strong>p99</strong>, not the mean.</td></tr>
+          <tr><td><strong>TPOT</strong></td><td>decode time ÷ output tokens</td><td>The mean ITL. Convenient; hides tail stalls.</td></tr>
+          <tr><td><strong>Throughput</strong></td><td>output tok/s, whole server</td><td>Cost per token. Trades directly against TTFT/ITL.</td></tr>
+          <tr><td><strong>Goodput</strong></td><td>req/s meeting <em>both</em> TTFT and TPOT SLOs</td><td><strong>The one that pays the bills.</strong> Throughput counts requests you already failed.</td></tr>
+          <tr><td><strong>MFU</strong></td><td>achieved model FLOP/s ÷ peak FLOP/s</td><td>Compute efficiency. Meaningful for <strong>prefill</strong>.</td></tr>
+          <tr><td><strong>HFU</strong></td><td>achieved <em>executed</em> FLOP/s ÷ peak</td><td>Counts recomputation. HFU &gt; MFU means you're doing work the model didn't need.</td></tr>
+          <tr><td><strong>MBU</strong></td><td>achieved GB/s ÷ peak GB/s</td><td>Bandwidth efficiency. The right metric for <strong>decode</strong>.</td></tr>
+          <tr><td><strong>KV cache util</strong></td><td>used blocks ÷ total blocks</td><td>Leading indicator of preemption. At 100% the scheduler starts evicting.</td></tr>
+          <tr><td><strong>Arithmetic intensity</strong></td><td>FLOP ÷ bytes</td><td>Tells you which of the above to even look at.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p><strong>Goodput</strong> is the one most people miss. Formally: the maximum request rate sustained while TTFT and TPOT constraints hold for a target fraction (typically 90%) of requests. A server at 3000 tok/s with 40% of requests busting their SLO has <em>lower</em> goodput than one at 2000 tok/s meeting all of them.</p>
+
+    <!-- ========== 4 ========== -->
+    <h2 id="measure">4 · Minimal production code — how it's actually measured</h2>
+
+    <h3 id="layers">Five layers, five tools</h3>
+
+    <figure>
+      <div class="svg-wrap">
+        <svg viewBox="0 0 700 290" role="img" aria-labelledby="figSt">
+          <title id="figSt">The five measurement layers from service SLO down to hardware counters, with the tool used at each on NVIDIA and non-NVIDIA hardware.</title>
+          <g font-family="system-ui">
+            <rect x="0" y="26" width="250" height="40" rx="6" fill="var(--series-1)" opacity="0.92"/>
+            <text x="12" y="44" font-size="11.5" fill="#fff" font-weight="700">1 · Service SLO</text>
+            <text x="12" y="59" font-size="10" fill="#fff">goodput, p99 TTFT/ITL</text>
+            <text x="266" y="43" font-size="10.5" fill="var(--text-secondary)">load generator: vllm bench serve,</text>
+            <text x="266" y="58" font-size="10.5" fill="var(--text-secondary)">genai-perf, locust · vendor-neutral</text>
+
+            <rect x="0" y="74" width="250" height="40" rx="6" fill="var(--series-1)" opacity="0.76"/>
+            <text x="12" y="92" font-size="11.5" fill="#fff" font-weight="700">2 · Server / scheduler</text>
+            <text x="12" y="107" font-size="10" fill="#fff">queue depth, KV util, batch size</text>
+            <text x="266" y="91" font-size="10.5" fill="var(--text-secondary)">Prometheus /metrics from vLLM,</text>
+            <text x="266" y="106" font-size="10.5" fill="var(--text-secondary)">SGLang, TGI, TRT-LLM · vendor-neutral</text>
+
+            <rect x="0" y="122" width="250" height="40" rx="6" fill="var(--series-2)" opacity="0.9"/>
+            <text x="12" y="140" font-size="11.5" fill="#fff" font-weight="700">3 · Framework / timeline</text>
+            <text x="12" y="155" font-size="10" fill="#fff">which kernel, how long, gaps</text>
+            <text x="266" y="139" font-size="10.5" fill="var(--text-secondary)">torch.profiler (all vendors) ·</text>
+            <text x="266" y="154" font-size="10.5" fill="var(--text-secondary)">nsys · rocprofv3 · XLA/TPU · Neuron</text>
+
+            <rect x="0" y="170" width="250" height="40" rx="6" fill="var(--series-2)" opacity="0.72"/>
+            <text x="12" y="188" font-size="11.5" fill="#fff" font-weight="700">4 · Kernel counters</text>
+            <text x="12" y="203" font-size="10" fill="#fff">roofline, SOL, occupancy</text>
+            <text x="266" y="187" font-size="10.5" fill="var(--text-secondary)">ncu (Nsight Compute) ·</text>
+            <text x="266" y="202" font-size="10.5" fill="var(--text-secondary)">rocprof-compute (ex-Omniperf)</text>
+
+            <rect x="0" y="218" width="250" height="40" rx="6" fill="var(--series-3)"/>
+            <text x="12" y="236" font-size="11.5" fill="#fff" font-weight="700">5 · Fleet telemetry</text>
+            <text x="12" y="251" font-size="10" fill="#fff">always-on, low overhead</text>
+            <text x="266" y="235" font-size="10.5" fill="var(--text-secondary)">DCGM exporter · amd-smi /</text>
+            <text x="266" y="250" font-size="10.5" fill="var(--text-secondary)">rocm-smi · xpu-smi · neuron-monitor</text>
+          </g>
+          <text x="0" y="282" font-size="10.5" fill="var(--text-secondary)" font-family="system-ui">Debug top-down: an SLO miss is a scheduler problem far more often than a kernel problem. Only reach layer 4 once 1–3 are clean.</text>
+        </svg>
+      </div>
+      <figcaption><strong>Figure 3.</strong> Layers 1–2 run always-on in production. Layers 3–4 are offline/sampled — <code>ncu</code> serialises kernels and replays them, so it is far too slow to leave on.</figcaption>
+    </figure>
+
+    <h3 id="code-vllm">Layer 2 — server metrics (vendor-neutral)</h3>
+
+    <div class="codeblock"><span class="lang">bash</span><pre><code class="language-bash"># vLLM exposes Prometheus metrics on the OpenAI-API port.
+curl -s http://localhost:8000/metrics | grep -E '^vllm:' | cut -d'{' -f1 | sort -u
+
+# The ones that matter:
+#   vllm:time_to_first_token_seconds        histogram -> p50/p95/p99 TTFT
+#   vllm:inter_token_latency_seconds        histogram -> p99 ITL  (the tail!)
+#   vllm:e2e_request_latency_seconds        histogram
+#   vllm:num_requests_running / _waiting    gauge -> queue depth, the leading indicator
+#   vllm:kv_cache_usage_perc                gauge -> preemption risk
+#   vllm:request_queue_time_seconds         histogram -> how much of TTFT is just queueing
+#   vllm:prompt_tokens_total / generation_tokens_total  counter -> throughput + MFU/MBU inputs</code></pre></div>
+
+    <div class="note warn">
+      <span class="tag">Renamed — dashboards break silently</span>
+      The <code>gpu_</code>-prefixed metrics were deprecated in vLLM <strong>0.10.0</strong> and hidden from <strong>0.11.0</strong>: <code>vllm:gpu_cache_usage_perc</code> is now <code>vllm:kv_cache_usage_perc</code>. A Grafana panel querying the old name shows <em>no data</em>, not an error. Always confirm against your build's own <code>/metrics</code>.
+    </div>
+
+    <div class="codeblock"><span class="lang">bash</span><pre><code class="language-bash"># Layer 1 — measure goodput, not throughput. Drive real load and set SLOs.
+vllm bench serve \
+  --model meta-llama/Llama-3.1-70B-Instruct \
+  --dataset-name sharegpt --num-prompts 1000 \
+  --request-rate 8 \
+  --percentile-metrics ttft,tpot,itl,e2el \
+  --metric-percentiles 50,95,99 \
+  --goodput ttft:1000 tpot:25          # ms thresholds -> req/s that MET both</code></pre></div>
+
+    <h3 id="code-mfu">Computing MFU / MBU from what the server already reports</h3>
+
+    <div class="codeblock"><span class="lang">python</span><pre><code class="language-python">def decode_efficiency(N, L, h, n_kv, head_dim, *, batch, ctx, tp,
+                      itl_s, peak_flops, peak_bw, w_bytes=2):
+    """
+    MBU and MFU for one decode step. Everything here is countable from
+    /metrics plus the model config -- no profiler needed.
+      N      total parameters
+      itl_s  MEASURED inter-token latency, seconds
+    """
+    kv_per_tok = 2 * L * n_kv * head_dim * w_bytes      # K and V
+    bytes_moved = (N * w_bytes + kv_per_tok * ctx * batch) / tp
+    flops       = (2 * N * batch + 4 * L * ctx * h * batch) / tp
+
+    mbu = (bytes_moved / itl_s) / peak_bw               # the decode metric
+    mfu = (flops       / itl_s) / peak_flops            # will look terrible. correctly.
+    floor_s = max(bytes_moved / peak_bw, flops / peak_flops)
+    return dict(mbu=mbu, mfu=mfu, floor_ms=floor_s * 1e3,
+                headroom=itl_s / floor_s,
+                bound="memory" if bytes_moved / peak_bw > flops / peak_flops else "compute")
+
+# Llama-3.1-70B, TP=4 on H100, batch 32, 2048 ctx, measured ITL 15 ms
+print(decode_efficiency(70.554e9, 80, 8192, 8, 128, batch=32, ctx=2048, tp=4,
+                        itl_s=0.015, peak_flops=989e12, peak_bw=3350e9))
+# -> mbu 0.81, mfu 0.079, floor_ms 12.13, headroom 1.24, bound 'memory'
+#    MBU 81% means you are near the hardware limit. MFU 7.9% is NOT a bug.</code></pre></div>
+
+    <h3 id="code-vendor">Layers 3–5 across vendors</h3>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Vendor</th><th>Fleet telemetry (always-on)</th><th>Timeline</th><th>Kernel counters / roofline</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>NVIDIA</strong></td>
+            <td><code>dcgm-exporter</code> → Prometheus. Use <code>DCGM_FI_PROF_PIPE_TENSOR_ACTIVE</code>, <code>..SM_ACTIVE</code>, <code>..SM_OCCUPANCY</code>, <code>..DRAM_ACTIVE</code> — <em>not</em> <code>DCGM_FI_DEV_GPU_UTIL</code>.</td>
+            <td><code>nsys profile</code></td>
+            <td><code>ncu --set roofline</code>; Speed-of-Light section gives % of peak per unit</td>
+          </tr>
+          <tr>
+            <td><strong>AMD</strong></td>
+            <td><code>amd-smi</code> / <code>rocm-smi</code>; AMD SMI exporter</td>
+            <td><code>rocprofv3 --kernel-trace --stats</code></td>
+            <td><code>rocprof-compute</code> (renamed from Omniperf in ROCm 6.3); <code>--roof-only</code> for roofline</td>
+          </tr>
+          <tr>
+            <td><strong>Intel</strong></td>
+            <td><code>xpu-smi</code> (Data Center GPU); Gaudi exposes its own telemetry</td>
+            <td><code>torch.profiler</code> with the XPU backend</td>
+            <td>VTune / Intel Advisor (Advisor has a GPU roofline)</td>
+          </tr>
+          <tr>
+            <td><strong>Google TPU</strong></td>
+            <td>Cloud Monitoring TPU metrics</td>
+            <td>XLA profiler → TensorBoard trace viewer</td>
+            <td>XLA records <code>model_flops</code> in trace events, so MFU is derivable directly</td>
+          </tr>
+          <tr>
+            <td><strong>AWS Trainium</strong></td>
+            <td><code>neuron-monitor</code>, <code>neuron-top</code></td>
+            <td>Neuron Profile</td>
+            <td>Neuron Explorer reports <strong>MFU/HFU and mean arithmetic intensity</strong> directly</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p><strong>The portable subset:</strong> layers 1–2 are pure software and identical everywhere; <code>torch.profiler</code> covers layer 3 on CUDA, ROCm and XPU with the same API. Only layers 4–5 are genuinely vendor-locked — so write your SLO and efficiency dashboards against layers 1–2 and you can change silicon without rewriting them.</p>
+
+    <!-- ========== 5 ========== -->
+    <h2 id="paper">5 · In practice — the pen-and-paper estimate</h2>
+
+    <p>Before touching a profiler, predict the answer. Five lines gets you within ~20% on any dense decoder.</p>
+
+    <div class="codeblock"><span class="lang">text</span><pre><code class="language-text">STEP 1  Parameters            N  = L·(4h² + 3h·ffn)  + V·h        [GQA: 2h² + 2h·n_kv·d]
+STEP 2  KV bytes per token     kv = 2 · L · n_kv · head_dim · bytes
+STEP 3  Prefill FLOPs          2NS + 4LS²h            → TTFT = that ÷ (π · MFU)
+STEP 4  Decode bytes per step  N·bytes + B·kv·S       → ITL  = that ÷ β        ← memory-bound
+STEP 5  Intensity              I = FLOPs ÷ bytes      → compare to π/β</code></pre></div>
+
+    <h3 id="worked-small">Worked: Qwen2.5-1.5B, A100-80, batch 1, 1024 ctx</h3>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Step</th><th>Arithmetic</th><th class="num">Result</th></tr></thead>
+        <tbody>
+          <tr><td>Params</td><td>28 · (4·1536² + 3·1536·8960) + 151936·1536, tied embeddings</td><td class="num">1.544 B</td></tr>
+          <tr><td>Weights (bf16)</td><td>1.544e9 × 2</td><td class="num">3.09 GB</td></tr>
+          <tr><td>KV / token</td><td>2 · 28 · 2 · 128 · 2 B</td><td class="num">28 KiB</td></tr>
+          <tr><td>Bytes / decode step</td><td>3.09 GB + 28 KiB · 1024</td><td class="num">3.117 GB</td></tr>
+          <tr><td>FLOPs / decode step</td><td>2·1.544e9 + 4·28·1024·1536</td><td class="num">3.26 GFLOP</td></tr>
+          <tr><td><strong>Intensity</strong></td><td>3.26e9 ÷ 3.117e9</td><td class="num"><strong>1.05 FLOP/B</strong></td></tr>
+          <tr><td>vs ridge</td><td>1.05 ≪ 153</td><td class="num">memory-bound, 146×</td></tr>
+          <tr><td><strong>ITL floor</strong></td><td>3.117 GB ÷ 2039 GB/s</td><td class="num"><strong>1.53 ms</strong> → 654 tok/s</td></tr>
+          <tr><td>If you measure 6 ms</td><td>MBU = 1.53/6, MFU = 3.26e9/6e-3/312e12</td><td class="num">MBU 25%, MFU 0.17%</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>MBU 25% is the actionable number: you are leaving <strong>4×</strong> on the table and the cause is overhead (kernel launches, Python, no CUDA graph), not the hardware. MFU 0.17% is <em>correct</em> and tells you nothing.</p>
+
+    <h3 id="worked-big">Worked: Llama-3.1-70B, TP=4 on H100, batch 32, 2048 ctx</h3>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Quantity</th><th>Arithmetic</th><th class="num">Result</th></tr></thead>
+        <tbody>
+          <tr><td>Params</td><td>80 · (2·8192² + 2·8192·1024 + 3·8192·28672) + 2·128256·8192</td><td class="num">70.55 B</td></tr>
+          <tr><td>Weights / GPU</td><td>141.1 GB ÷ 4</td><td class="num">35.3 GB</td></tr>
+          <tr><td>KV / token</td><td>2 · 80 · 8 · 128 · 2 B</td><td class="num">320 KiB</td></tr>
+          <tr><td>KV / GPU</td><td>320 KiB · 2048 · 32 ÷ 4</td><td class="num">5.37 GB</td></tr>
+          <tr><td>Total / GPU</td><td>35.3 + 5.4</td><td class="num">40.7 GB of 80</td></tr>
+          <tr><td>FLOPs / step / GPU</td><td>(2·70.55e9·32 + 4·80·2048·8192·32) ÷ 4</td><td class="num">1.17 TFLOP</td></tr>
+          <tr><td>Memory time</td><td>40.65 GB ÷ 3350 GB/s</td><td class="num">12.13 ms</td></tr>
+          <tr><td>Compute time</td><td>1.17 TFLOP ÷ 989 TFLOP/s</td><td class="num">1.18 ms</td></tr>
+          <tr><td><strong>Bound by</strong></td><td>12.13 &gt; 1.18</td><td class="num"><strong>memory, 10.2×</strong></td></tr>
+          <tr><td><strong>ITL floor</strong></td><td>max(12.13, 1.18)</td><td class="num"><strong>12.13 ms</strong></td></tr>
+          <tr><td>Throughput ceiling</td><td>32 ÷ 12.13 ms</td><td class="num">2 638 tok/s</td></tr>
+          <tr><td>At the floor</td><td>—</td><td class="num">MBU 100%, MFU 9.8%</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>And the TTFT side, from prefill FLOPs <span class="katex-inline">\(2NS + 4LS^2h\)</span> divided over TP=4:</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th class="num">Prompt</th><th class="num">TFLOP / GPU</th><th class="num">Ideal TTFT</th><th class="num">@70% MFU</th><th class="num">@50% MFU</th></tr></thead>
+        <tbody>
+          <tr><td class="num">512</td><td class="num">18.2</td><td class="num">18 ms</td><td class="num">26 ms</td><td class="num">37 ms</td></tr>
+          <tr><td class="num">2 048</td><td class="num">75.0</td><td class="num">76 ms</td><td class="num">108 ms</td><td class="num">152 ms</td></tr>
+          <tr><td class="num">8 192</td><td class="num">333.0</td><td class="num">337 ms</td><td class="num">481 ms</td><td class="num">673 ms</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Note the <span class="katex-inline">\(S^2\)</span>: 4× the prompt costs 4.4× the TTFT at 2k, but 16× more attention FLOPs by 8k. That quadratic is what chunked prefill exists to schedule around.</p>
+
+    <!-- ========== 6 ========== -->
+    <h2 id="improvements">6 · Expected improvement from each optimisation</h2>
+
+    <p>The roofline predicts <em>which</em> optimisations can possibly help. An optimisation only pays if it attacks the axis you are actually bound on:</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Optimisation</th><th>Moves</th><th>Helps</th><th>Reported gain</th></tr></thead>
+        <tbody>
+          <tr><td><strong>FlashAttention-2</strong></td><td>↓ bytes (no S² matrix in HBM)</td><td>prefill &amp; long ctx</td><td>Up to <strong>230 TFLOP/s ≈ 73% of A100 peak</strong>; 1.7–3.0× over FA1, 3–10× over naive. Only <strong>35%</strong> of peak on H100 — it predates Hopper.</td></tr>
+          <tr><td><strong>FlashAttention-3</strong></td><td>+ async/warp-spec for Hopper</td><td>prefill on H100</td><td><strong>1.5–2.0× over FA2</strong>, 740 TFLOP/s ≈ 75% of H100 peak; ~1.2 PFLOP/s in FP8</td></tr>
+          <tr><td><strong>Fused kernels</strong> (RMSNorm+residual, SwiGLU, fused QKV)</td><td>↓ bytes (no round-trip per op)</td><td>decode</td><td>Removes one HBM read+write per fused boundary. Small per-op, additive over dozens of layers.</td></tr>
+          <tr><td><strong>CUDA graphs</strong></td><td>↓ launch overhead (neither axis)</td><td>decode, small batch</td><td><strong>~1.26×</strong> measured at batch 1 on H100 (Qwen2.5-7B); ~20.6% of step time was launch overhead</td></tr>
+          <tr><td><strong>torch.compile</strong></td><td>fusion + launch overhead</td><td>both</td><td>~<strong>1.2–1.32×</strong> TTFT at batch 1 depending on mode</td></tr>
+          <tr><td><strong>Quantisation</strong> (FP8/INT4 weights)</td><td>↓ bytes <em>directly</em></td><td><strong>decode, most of all</strong></td><td>Halving weight bytes ≈ halves the decode floor. FP8 also ~2× compute peak on Hopper (1979 vs 989 TFLOP/s dense).</td></tr>
+          <tr><td><strong>GQA / MQA</strong></td><td>↓ KV bytes</td><td>decode at long ctx</td><td>Llama-70B: 8× smaller KV (320 KiB vs 2560 KiB per token) — raises the intensity <em>ceiling</em> 8×</td></tr>
+          <tr><td><strong>Larger batch</strong></td><td>↑ intensity</td><td>decode, short ctx only</td><td>Bounded by <span class="katex-inline">\(2N/\text{KV}\)</span> — see §3</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3 id="fa-math">Why FlashAttention's gain is a formula, not a vibe</h3>
+
+    <p>Naive attention materialises an <span class="katex-inline">\(S \times S\)</span> score matrix per head per layer in HBM. FlashAttention tiles it in SRAM and never writes it. The traffic ratio is</p>
+
+    $$ \frac{\text{naive}}{\text{flash}} \;\approx\; \frac{2 L\, n_q S^2 \cdot b}{4 L S h \cdot b} \;=\; \frac{n_q S}{2h} \;=\; \frac{S}{2 d_{\text{head}}} $$
+
+    <p>With <span class="katex-inline">\(d_{\text{head}} = 128\)</span> that is simply <strong><span class="katex-inline">\(S/256\)</span></strong>:</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th class="num">Context</th><th class="num">Naive score traffic (70B)</th><th class="num">Flash Q/K/V/O traffic</th><th class="num">Reduction</th></tr></thead>
+        <tbody>
+          <tr><td class="num">1 024</td><td class="num">21.5 GB</td><td class="num">5.4 GB</td><td class="num">4×</td></tr>
+          <tr><td class="num">4 096</td><td class="num">343.6 GB</td><td class="num">21.5 GB</td><td class="num">16×</td></tr>
+          <tr><td class="num">8 192</td><td class="num">1 374 GB</td><td class="num">42.9 GB</td><td class="num">32×</td></tr>
+          <tr><td class="num">16 384</td><td class="num">5 498 GB</td><td class="num">85.9 GB</td><td class="num">64×</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>This is also the <em>memory</em> argument: on Qwen2.5-1.5B at 16k context, one layer's score matrix alone is <strong>6.4 GB</strong> — it does not fit a T4 beside the weights. FlashAttention turns attention from <span class="katex-inline">\(O(S^2)\)</span> memory into <span class="katex-inline">\(O(S)\)</span>, which is why long context is possible at all, separately from being faster.</p>
+
+    <!-- ========== 7 ========== -->
+    <h2 id="scale">7 · When to use which metric — typical scale</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Situation</th><th>Primary metric</th><th>Why</th></tr></thead>
+        <tbody>
+          <tr><td>Batch 1, local / edge</td><td><strong>MBU</strong>, ITL</td><td>Pure bandwidth problem. MFU will read &lt;1% and that is correct.</td></tr>
+          <tr><td>Interactive chat, batch 2–32</td><td><strong>Goodput</strong> + p99 ITL</td><td>You are trading latency for throughput; only goodput prices that trade.</td></tr>
+          <tr><td>Batch &gt; 64, short prompts</td><td><strong>MFU</strong> + tensor-pipe activity</td><td>High enough intensity that compute starts to matter.</td></tr>
+          <tr><td>Long context (&gt; 8k)</td><td><strong>MBU</strong> + KV util</td><td>KV traffic dominates; the intensity ceiling collapses. Watch preemption.</td></tr>
+          <tr><td>Prefill-heavy (RAG, summarise)</td><td><strong>MFU</strong>, TTFT</td><td>Genuinely compute-bound — the one place MFU is the right number.</td></tr>
+          <tr><td>Fleet capacity planning</td><td><strong>Tensor-pipe activity</strong>, goodput/$</td><td><code>GPU_UTIL</code> will tell you you're full when you're 20% used.</td></tr>
+          <tr><td>Kernel optimisation</td><td><strong>Roofline + SOL</strong></td><td>Only here do you need <code>ncu</code> / <code>rocprof-compute</code>.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- ========== 8 ========== -->
+    <h2 id="limits">8 · Limitations and shortcomings</h2>
+
+    <p>The roofline assumes a kernel is limited by either peak FLOP/s or peak HBM bandwidth, and that both are achievable. Neither holds exactly: it ignores cache hierarchy, occupancy, launch overhead and interconnect, so a kernel can sit far below both roofs while being bound by none of them — latency-bound, as small-batch decode often is. Treat the roofline as an upper bound and a diagnosis of <em>which</em> resource to attack, never as a prediction of achieved time.</p>
+
+    <ul>
+      <li><strong>Peak numbers are marketing-adjacent.</strong> Vendor TFLOPS usually quote <em>with sparsity</em> — H100's 3 958 FP8 TFLOPS is 1 979 dense. Using the sparse figure halves every MFU you report.</li>
+      <li><strong>Counters are not free.</strong> <code>ncu</code> serialises and replays kernels; it cannot run in production. DCGM profiling fields have real (if small) overhead and some are mutually exclusive on older drivers.</li>
+      <li><strong>MFU is comparable only within a FLOP convention.</strong> <span class="katex-inline">\(2N\)</span> per token, with or without attention, with or without embeddings — papers differ. State yours.</li>
+      <li><strong>Non-NVIDIA roofline tooling lags.</strong> MI300X roofline support in <code>rocprof-compute</code> has been intermittent across ROCm releases; check it works on your <code>gfx</code> target before planning around it.</li>
+    </ul>
+
+    <!-- ========== 9 ========== -->
+    <h2 id="alternatives">9 · What's preferred instead and why</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Instead of…</th><th>Use</th><th>Because</th></tr></thead>
+        <tbody>
+          <tr><td><code>nvidia-smi</code> GPU util</td><td><code>DCGM_FI_PROF_PIPE_TENSOR_ACTIVE</code> + <code>SM_OCCUPANCY</code></td><td>Duty cycle vs actual work. 100% util at 3% tensor activity is routine.</td></tr>
+          <tr><td>Throughput</td><td><strong>Goodput</strong> at a stated SLO</td><td>Throughput counts requests that already missed their deadline.</td></tr>
+          <tr><td>Mean ITL / TPOT</td><td><strong>p95 / p99 ITL</strong></td><td>Users feel stalls, not averages. A 12 ms mean with a 400 ms p99 reads as broken.</td></tr>
+          <tr><td>MFU on decode</td><td><strong>MBU</strong></td><td>Decode is memory-bound; MFU measures the resource you aren't using.</td></tr>
+          <tr><td>MFU alone on training</td><td>MFU <em>and</em> HFU</td><td>The gap is your recomputation overhead; HFU can rise while nothing gets faster.</td></tr>
+          <tr><td>Self-reported MFU</td><td>Counter-derived MFU</td><td>Reported 54% vs measured 26% is a real, documented gap.</td></tr>
+          <tr><td>Synthetic fixed-length benchmarks</td><td>Replayed production traces</td><td>Fixed 128/128 prompts hide the queueing and KV pressure that dominate real p99.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- ========== 10 ========== -->
+    <h2 id="qa">10 · Interview Q&amp;A</h2>
+
+    <details><summary>Your dashboard shows 100% GPU utilization. Are you out of GPU?</summary>
+      <div class="answer">Almost certainly not. <code>DCGM_FI_DEV_GPU_UTIL</code> / <code>nvidia-smi</code> utilization is a <em>duty cycle</em>: the fraction of sampled time during which at least one kernel was resident. One tiny kernel pins it at 100%. Check <code>SM_ACTIVE</code> (how many SMs), <code>SM_OCCUPANCY</code> (how many warps per SM) and <code>PIPE_TENSOR_ACTIVE</code> (actual matmul). During decode it is normal to see 100% / 18% / 11% / 3% — the GPU is busy waiting on HBM, not computing.</div>
+    </details>
+
+    <details><summary>Define MFU and MBU, and say which you'd report for a chat serving workload.</summary>
+      <div class="answer">MFU = achieved model FLOP/s ÷ peak FLOP/s. MBU = achieved bytes/s ÷ peak bandwidth. For chat, decode dominates wall-clock and decode is memory-bound, so <strong>MBU</strong> is the efficiency number; MFU on decode will read low single digits no matter how good your server is. Report MFU for the prefill phase, where large GEMMs genuinely saturate the tensor cores. Best answer: report both, labelled by phase.</div>
+    </details>
+
+    <details><summary>What's the ridge point, and what is it for a H100?</summary>
+      <div class="answer">The arithmetic intensity at which the memory roof meets the compute roof: <span class="katex-inline">\(I^* = \pi/\beta\)</span>. H100 SXM: 989 TFLOP/s ÷ 3350 GB/s ≈ <strong>295 FLOP/byte</strong>. A kernel below that is memory-bound. Batch-1 decode sits at ~1 FLOP/byte, i.e. ~300× below the ridge — which is why decode throughput tracks HBM bandwidth almost exactly and barely responds to a faster-compute GPU.</div>
+    </details>
+
+    <details><summary>Can you always fix memory-bound decode by raising the batch size?</summary>
+      <div class="answer">No, and this is the good answer. Intensity is <span class="katex-inline">\(2NB/(2N + B\cdot\text{KV})\)</span>, which saturates at <span class="katex-inline">\(2N/\text{KV}\)</span> as <span class="katex-inline">\(B\to\infty\)</span> because KV traffic scales <em>with</em> the batch while the weight read is amortised. For Llama-70B at 8k context the ceiling is ~53 FLOP/byte, below every current ridge point — so no batch size reaches the compute roof. Fix it by shrinking bytes instead: GQA, quantised KV, or a smaller context.</div>
+    </details>
+
+    <details><summary>Estimate the ITL floor for a 70B model on 4×H100, batch 32, 2k context.</summary>
+      <div class="answer">Weights 70.5 B × 2 B = 141 GB, ÷4 = 35.3 GB/GPU. KV = 2·80·8·128·2 B = 320 KiB/token; ×2048×32÷4 = 5.4 GB/GPU. Total ≈ 40.7 GB per step. At 3350 GB/s that's <strong>12.1 ms</strong>. Compute is 1.17 TFLOP/GPU ÷ 989 TFLOP/s ≈ 1.2 ms, so memory dominates 10×. Floor ≈ 12 ms → ~2 600 tok/s aggregate. If you measure 15 ms you're at 81% MBU — close to optimal, stop tuning.</div>
+    </details>
+
+    <details><summary>What's the difference between MFU and HFU?</summary>
+      <div class="answer">MFU counts the FLOPs the <em>model definition</em> requires; HFU counts the FLOPs the hardware actually <em>executed</em>. They diverge when you recompute — activation checkpointing re-runs the forward pass, so hardware FLOPs exceed model FLOPs. Megatron reports e.g. 41.5% MFU vs 43.7% HFU for a 22B model. The gap is your recomputation tax: HFU can go up while training gets no faster, which is exactly why PaLM introduced MFU as the implementation-independent metric.</div>
+    </details>
+
+    <details><summary>How would you measure all this on AMD or TPU?</summary>
+      <div class="answer">Layers 1–2 are identical — the load generator and the server's Prometheus metrics are pure software. <code>torch.profiler</code> covers the timeline on CUDA, ROCm and XPU with one API. Only the bottom two layers differ: AMD uses <code>amd-smi</code>/<code>rocm-smi</code> for telemetry, <code>rocprofv3</code> for traces and <code>rocprof-compute</code> (ex-Omniperf, renamed in ROCm 6.3) for roofline; TPU uses the XLA profiler, which conveniently records <code>model_flops</code> in trace events so MFU falls out directly; Trainium's Neuron Explorer reports MFU/HFU and arithmetic intensity natively. The <em>arithmetic</em> — intensity vs ridge point — is vendor-independent.</div>
+    </details>
+
+    <details><summary>You add FlashAttention and decode barely improves. Why?</summary>
+      <div class="answer">FlashAttention removes the <span class="katex-inline">\(S^2\)</span> score-matrix traffic, and in <em>decode</em> there is no <span class="katex-inline">\(S^2\)</span> matrix — you attend one query against S keys, which is already <span class="katex-inline">\(O(S)\)</span>. Decode time is dominated by streaming the weights (and the KV cache), which FlashAttention doesn't touch. Expect big prefill/TTFT wins and long-context memory wins, but for decode reach for quantisation, GQA or paged KV instead. The traffic ratio <span class="katex-inline">\(S/2d_\text{head}\)</span> is a <em>prefill</em> formula.</div>
+    </details>
+
+    <details><summary>What is goodput and why prefer it to throughput?</summary>
+      <div class="answer">Goodput is the maximum request rate sustained while <em>both</em> TTFT and TPOT SLOs hold for a target fraction of requests (typically 90%). Throughput counts tokens you emitted, including for requests that already blew their deadline and whose users left. Two servers at 3000 and 2000 tok/s can rank in the opposite order on goodput. It is also the metric that makes the prefill/decode scheduling trade-off legible — it's what DistServe optimises for.</div>
+    </details>
+
+    <details><summary>Prefill FLOPs scale with S². When does the attention term actually matter?</summary>
+      <div class="answer">Compare <span class="katex-inline">\(4LS^2h\)</span> to <span class="katex-inline">\(2NS\)</span>: attention dominates once <span class="katex-inline">\(S > N/(2Lh)\)</span>. For Llama-70B that's ~54k tokens, so at 8k attention is still only ~13% of prefill FLOPs. For Qwen2.5-1.5B it's ~18k, and at 8k attention is already 31%. Counter-intuitive consequence: <strong>small models become attention-dominated at shorter contexts</strong> than large ones, because they have fewer weight FLOPs to hide it behind.</div>
+    </details>
+
+    <!-- ========== 11 ========== -->
+    <h2 id="cheatsheet">11 · Cheat sheet</h2>
+    <ul>
+      <li><strong>Ridge point</strong> <span class="katex-inline">\(= \pi/\beta\)</span>: T4 203, A10 208, A100 153, H100 295 FLOP/byte. Decode at batch 1 sits at ~1.</li>
+      <li><strong>Prefill = compute-bound → MFU.</strong> <strong>Decode = memory-bound → MBU.</strong> Quoting the wrong one makes a good server look broken.</li>
+      <li><strong>Decode's intensity ceiling is <span class="katex-inline">\(2N/\text{KV}\)</span></strong> — if that's under the ridge, no batch size saves you. Shrink bytes, don't add batch.</li>
+      <li><strong><code>GPU_UTIL</code> is a duty cycle.</strong> Alert on <code>PIPE_TENSOR_ACTIVE</code>; 100%/18%/11%/3% across the four metrics is a normal decode profile.</li>
+      <li><strong>FlashAttention's prefill traffic win is <span class="katex-inline">\(S/2d_\text{head}\)</span></strong> (= S/256 at head_dim 128) — and it does roughly nothing for decode.</li>
+      <li><strong>Optimise for goodput</strong>, carry p99 ITL, and estimate the floor before you profile.</li>
+    </ul>
+
+    <h2 id="sources">Sources</h2>
+    <ul style="font-size:13.5px">
+      <li><a href="https://arxiv.org/abs/2205.05198" target="_blank" rel="noopener">Korthikanti et al. — Reducing Activation Recomputation (MFU vs HFU, arXiv:2205.05198)</a> · <a href="https://arxiv.org/abs/2204.02311" target="_blank" rel="noopener">PaLM (MFU, arXiv:2204.02311)</a></li>
+      <li><a href="https://arxiv.org/abs/2401.09670" target="_blank" rel="noopener">DistServe — goodput (arXiv:2401.09670)</a> · <a href="https://arxiv.org/abs/2410.14257" target="_blank" rel="noopener">Revisiting SLO and Goodput Metrics (arXiv:2410.14257)</a></li>
+      <li><a href="https://arxiv.org/abs/2307.08691" target="_blank" rel="noopener">FlashAttention-2 (arXiv:2307.08691)</a> · <a href="https://pytorch.org/blog/flashattention-3/" target="_blank" rel="noopener">FlashAttention-3 (PyTorch blog)</a></li>
+      <li><a href="https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html" target="_blank" rel="noopener">Nsight Compute Profiling Guide (Speed of Light, roofline)</a> · <a href="https://developer.nvidia.com/blog/measure-gpu-compute-efficiency-at-scale-with-nvidia-tensor-flop-utilization/" target="_blank" rel="noopener">NVIDIA — Tensor FLOP utilization at scale</a></li>
+      <li><a href="https://rocm.docs.amd.com/projects/rocprofiler-compute/en/latest/" target="_blank" rel="noopener">rocprofiler-compute (ex-Omniperf)</a> · <a href="https://docs.vllm.ai/en/latest/design/metrics/" target="_blank" rel="noopener">vLLM — Metrics design</a> · <a href="https://developers.googleblog.com/how-to-use-google-microbenchmarks-for-evaluating-tpu-performance/" target="_blank" rel="noopener">Google — TPU microbenchmarks &amp; MFU</a></li>
+      <li><a href="https://www.nvidia.com/en-us/data-center/h100/" target="_blank" rel="noopener">NVIDIA H100 datasheet (peak FLOPS, "with sparsity" footnote)</a> · <a href="https://arxiv.org/abs/2605.20799" target="_blank" rel="noopener">Fleet-scale GPU efficiency: reported vs counter-measured MFU (arXiv:2605.20799)</a></li>
+    </ul>
+  </main>
+
+  <aside class="toc">
+    <p class="toc-title">On this page</p>
+    <nav id="tocList"></nav>
+  </aside>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" integrity="sha384-7zkQWkzuo3B5mTepMUcHkMB5jZaolc2xDwL6VFqjFALcbeS9Ggm/Yr2r3Dy4lfFg" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" integrity="sha384-43gviWU0YVjaDtb/GhzOouOXtZMP/7XUzwPTstBeZFe/+rCMvRwr4yROQP43s0Xk" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="../assets/docs.js"></script>
+<script>
+/* ============================================================
+   Roofline calculator. Every number is computed from the closed
+   forms in §3 and §5 — nothing here is simulated or invented.
+   ============================================================ */
+(function () {
+  "use strict";
+  if (!window.Chart) { console.warn("Chart.js missing"); return; }
+  const TH = window.docsChartTheme ? window.docsChartTheme() : {};
+  const el = (id) => document.getElementById(id);
+
+  // ---- verified model configs (checked against HF config.json) ----
+  const MODELS = {
+    qwen:    { name: "Qwen2.5-1.5B",  L: 28, h: 1536, nq: 12, nkv: 2, hd: 128, N: 1.5437e9 },
+    llama70: { name: "Llama-3.1-70B", L: 80, h: 8192, nq: 64, nkv: 8, hd: 128, N: 70.554e9 },
+  };
+  // ---- published specs: HBM GB/s, dense bf16 TFLOP/s, VRAM GB ----
+  const GPUS = {
+    T4:   { bw: 320,  tf: 65,  vram: 16 },
+    A10:  { bw: 600,  tf: 125, vram: 24 },
+    A100: { bw: 2039, tf: 312, vram: 80 },
+    H100: { bw: 3350, tf: 989, vram: 80 },
+  };
+  const TPS = [1, 2, 4, 8];
+  const BATCHES = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512];
+
+  let wb = 2; // weight bytes
+
+  const kvPerTok = (m) => 2 * m.L * m.nkv * m.hd * wb;
+
+  function calc() {
+    const m = MODELS[el("sModel").value];
+    const g = GPUS[el("sGpu").value];
+    const tp = TPS[+el("sTP").value];
+    const B = BATCHES[+el("sBatch").value];
+    const S = Math.pow(2, +el("sCtx").value);
+    const eff = +el("sEff").value / 10;
+
+    const kv = kvPerTok(m);
+    const beta = g.bw * 1e9, pi = g.tf * 1e12;
+
+    // decode
+    const dBytes = (m.N * wb + kv * S * B) / tp;
+    const dFlops = (2 * m.N * B + 4 * m.L * S * m.h * B) / tp;
+    const dI = dFlops / dBytes;
+    const dTmem = dBytes / beta, dTcmp = dFlops / pi;
+    const dFloor = Math.max(dTmem, dTcmp);
+
+    // prefill (one prompt of S tokens)
+    const pBytes = (m.N * wb + kv * S) / tp;
+    const pFlops = (2 * m.N * S + 4 * m.L * S * S * m.h) / tp;
+    const pI = pFlops / pBytes;
+    const pFloor = Math.max(pBytes / beta, pFlops / pi);
+
+    const itl = dFloor * eff;
+    return { m, g, tp, B, S, eff, kv, beta, pi, dBytes, dFlops, dI, dTmem, dTcmp,
+             dFloor, pBytes, pFlops, pI, pFloor, itl,
+             mbu: (dBytes / itl) / beta, mfu: (dFlops / itl) / pi,
+             memGB: dBytes / 1e9, ridge: pi / beta, ceiling: (2 * m.N) / (kv * S) };
+  }
+
+  const roofAt = (I, c) => Math.min(c.pi, c.beta * I) / 1e12;   // TFLOP/s
+
+  /* ---------- chart 1: roofline ---------- */
+  const XS = [];
+  for (let e = -1; e <= 4.5; e += 0.075) XS.push(Math.pow(10, e));
+
+  const c1 = new Chart(el("chartRoof"), {
+    type: "line",
+    data: { datasets: [
+      { label: "roofline", data: [], borderColor: TH.baseline, borderWidth: 2,
+        pointRadius: 0, pointHoverRadius: 0, tension: 0, order: 3 },
+      { label: "prefill", data: [], borderColor: TH.s1, backgroundColor: TH.s1,
+        pointRadius: 7, pointHoverRadius: 9, pointBorderColor: TH.surface,
+        pointBorderWidth: 2, showLine: false, order: 1 },
+      { label: "decode", data: [], borderColor: TH.s2, backgroundColor: TH.s2,
+        pointRadius: 7, pointHoverRadius: 9, pointBorderColor: TH.surface,
+        pointBorderWidth: 2, showLine: false, order: 1 },
+    ]},
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      layout: { padding: { top: 10, right: 14 } },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          backgroundColor: TH.surface, titleColor: TH.ink, bodyColor: TH.ink,
+          borderColor: TH.baseline, borderWidth: 1, padding: 10,
+          titleFont: { family: TH.font, size: 12 }, bodyFont: { family: TH.font, size: 12 },
+          callbacks: {
+            label: (it) => it.dataset.label + ": I=" + it.parsed.x.toFixed(2) +
+              " FLOP/B, " + it.parsed.y.toFixed(1) + " TFLOP/s",
+          },
+        },
+      },
+      scales: {
+        x: { type: "logarithmic", title: { display: true, text: "arithmetic intensity (FLOP/byte)",
+             color: TH.ink2, font: { family: TH.font, size: 11.5 } },
+             grid: { color: TH.grid, drawTicks: false }, border: { color: TH.baseline },
+             ticks: { color: TH.ink2, font: { family: TH.font, size: 10.5 },
+                      callback: (v) => ([0.1,1,10,100,1000,10000].includes(v) ? v : "") } },
+        y: { type: "logarithmic", title: { display: true, text: "attainable TFLOP/s",
+             color: TH.ink2, font: { family: TH.font, size: 11.5 } },
+             grid: { color: TH.grid, drawTicks: false }, border: { display: false },
+             ticks: { color: TH.ink2, font: { family: TH.font, size: 10.5 },
+                      callback: (v) => ([0.1,1,10,100,1000].includes(v) ? v : "") } },
+      },
+    },
+    plugins: [{
+      id: "roofLabels",
+      afterDatasetsDraw(ch) {
+        const ctx = ch.ctx; ctx.save();
+        ctx.font = "600 11px " + (TH.font || "system-ui");
+        [1, 2].forEach((di) => {
+          const meta = ch.getDatasetMeta(di); const p = meta.data[0];
+          if (!p) return;
+          ctx.fillStyle = ch.data.datasets[di].borderColor;
+          ctx.textAlign = di === 1 ? "right" : "left";
+          ctx.fillText(ch.data.datasets[di].label, p.x + (di === 1 ? -11 : 11), p.y + 4);
+        });
+        ctx.restore();
+      },
+    }],
+  });
+
+  /* ---------- chart 2: intensity vs batch ---------- */
+  const CTXS = [512, 4096, 32768];
+  const COLS = [TH.s1, TH.s2, TH.s3];
+  const c2 = new Chart(el("chartBatch"), {
+    type: "line",
+    data: {
+      labels: BATCHES,
+      datasets: CTXS.map((S, i) => ({
+        label: S + " tok", data: [], borderColor: COLS[i], backgroundColor: COLS[i],
+        borderWidth: 2, pointRadius: 0, pointHoverRadius: 5, tension: 0.25,
+      })).concat([{
+        label: "ridge", data: [], borderColor: TH.baseline, borderWidth: 1.5,
+        pointRadius: 0, pointHoverRadius: 0, tension: 0,
+      }]),
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      interaction: { mode: "index", intersect: false },
+      layout: { padding: { top: 8, right: 54 } },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          backgroundColor: TH.surface, titleColor: TH.ink, bodyColor: TH.ink,
+          borderColor: TH.baseline, borderWidth: 1, padding: 10,
+          titleFont: { family: TH.font, size: 12 }, bodyFont: { family: TH.font, size: 12 },
+          callbacks: { title: (it) => "batch " + it[0].label,
+                       label: (it) => it.dataset.label + ": " + it.parsed.y.toFixed(1) + " FLOP/B" },
+        },
+      },
+      scales: {
+        x: { title: { display: true, text: "batch size", color: TH.ink2,
+             font: { family: TH.font, size: 11.5 } },
+             grid: { display: false }, border: { color: TH.baseline },
+             ticks: { color: TH.ink2, font: { family: TH.font, size: 10.5 } } },
+        y: { type: "logarithmic", title: { display: true, text: "intensity (FLOP/byte)",
+             color: TH.ink2, font: { family: TH.font, size: 11.5 } },
+             grid: { color: TH.grid, drawTicks: false }, border: { display: false },
+             ticks: { color: TH.ink2, font: { family: TH.font, size: 10.5 },
+                      callback: (v) => ([0.1,1,10,100,1000].includes(v) ? v : "") } },
+      },
+    },
+    plugins: [{
+      id: "endLab2",
+      afterDatasetsDraw(ch) {
+        const ctx = ch.ctx; ctx.save();
+        ctx.font = "600 10.5px " + (TH.font || "system-ui");
+        ctx.textBaseline = "middle";
+        ch.data.datasets.forEach((ds, i) => {
+          const meta = ch.getDatasetMeta(i);
+          if (i === 3) {
+            // Ridge label goes on the LEFT: at high batch the 512-tok curve
+            // approaches the ridge and the two labels would overlap.
+            const first = meta.data[0];
+            if (!first) return;
+            ctx.fillStyle = ds.borderColor;
+            ctx.textAlign = "left";
+            ctx.fillText("ridge", first.x + 6, first.y + 11);   // below: above would clip
+            return;
+          }
+          const last = meta.data[meta.data.length - 1];
+          if (!last) return;
+          ctx.fillStyle = ds.borderColor;
+          ctx.textAlign = "left";
+          ctx.fillText(CTXS[i] >= 1024 ? (CTXS[i] / 1024) + "k" : String(CTXS[i]),
+                       last.x + 6, last.y);
+        });
+        ctx.restore();
+      },
+    }],
+  });
+
+  /* ---------- render ---------- */
+  function fmtB(x) { return x >= 1e9 ? (x / 1e9).toFixed(2) + " G" : (x / 1e6).toFixed(1) + " M"; }
+
+  function render() {
+    const c = calc();
+    el("vTP").textContent = c.tp;
+    el("vBatch").textContent = c.B;
+    el("vCtx").textContent = c.S >= 1024 ? (c.S / 1024) + "k" : c.S;
+    el("vEff").textContent = c.eff.toFixed(1) + "×";
+
+    const memBound = c.dTmem > c.dTcmp;
+    el("tBound").textContent = memBound ? "memory" : "compute";
+    el("tileBound").className = "tile " + (memBound ? "" : "ok");
+    el("tBoundSub").textContent = memBound
+      ? (c.dTmem / c.dTcmp).toFixed(1) + "× more memory time"
+      : (c.dTcmp / c.dTmem).toFixed(1) + "× more compute time";
+
+    el("tITL").textContent = c.dFloor * 1000 < 10
+      ? (c.dFloor * 1000).toFixed(2) + " ms" : (c.dFloor * 1000).toFixed(1) + " ms";
+    el("tITLsub").textContent = "measured " + (c.itl * 1000).toFixed(1) + " ms";
+
+    el("tMBU").textContent = (100 * c.mbu).toFixed(0) + "%";
+    el("tMFU").textContent = (100 * c.mfu).toFixed(c.mfu < 0.1 ? 2 : 1) + "%";
+    el("tTput").textContent = Math.round(c.B / c.itl).toLocaleString();
+
+    const fits = c.memGB <= c.g.vram;
+    el("tMem").textContent = c.memGB.toFixed(1) + " GB";
+    el("tileFit").className = "tile " + (fits ? "" : "bad");
+    el("tMemSub").textContent = fits
+      ? "of " + c.g.vram + " GB — fits"
+      : "EXCEEDS " + c.g.vram + " GB — raise TP";
+
+    // roofline
+    c1.data.datasets[0].data = XS.map((x) => ({ x, y: roofAt(x, c) }));
+    c1.data.datasets[1].data = [{ x: c.pI, y: (c.pFlops / c.pFloor / 1e12) / c.eff }];
+    c1.data.datasets[2].data = [{ x: c.dI, y: (c.dFlops / c.itl) / 1e12 }];
+    c1.update("none");
+
+    el("capRoof").textContent =
+      "Log–log, computed not measured. " + c.m.name + " on " + el("sGpu").value +
+      " ×" + c.tp + ", batch " + c.B + ", ctx " + c.S +
+      ". Ridge " + c.ridge.toFixed(0) + " FLOP/B; decode sits at " + c.dI.toFixed(2) +
+      " (" + (c.ridge / c.dI).toFixed(0) + "× below). Decode's ceiling at this context is " +
+      c.ceiling.toFixed(1) + " FLOP/B" +
+      (c.ceiling < c.ridge ? " — under the ridge, so NO batch size reaches the compute roof." : ".");
+
+    const tb = el("tbRoof");
+    if (tb) {
+      const row = (n, fl, by, I, fo) =>
+        "<tr><td>" + n + "</td><td class='num'>" + fmtB(fl) + "FLOP</td><td class='num'>" +
+        (by / 1e9).toFixed(2) + " GB</td><td class='num'>" + I.toFixed(2) +
+        "</td><td class='num'>" + (fo * 1000).toFixed(2) + " ms</td><td>" +
+        (I < c.ridge ? "memory" : "compute") + "</td></tr>";
+      tb.innerHTML = row("Prefill (" + c.S + " tok)", c.pFlops, c.pBytes, c.pI, c.pFloor) +
+                     row("Decode (batch " + c.B + ")", c.dFlops, c.dBytes, c.dI, c.dFloor);
+    }
+
+    // chart 2
+    CTXS.forEach((S, i) => {
+      const kv = kvPerTok(c.m);
+      c2.data.datasets[i].data = BATCHES.map(
+        (B) => (2 * c.m.N * B) / (2 * c.m.N + B * kv * S));
+    });
+    c2.data.datasets[3].data = BATCHES.map(() => c.ridge);
+    c2.update("none");
+
+    const tb2 = el("tbBatch");
+    if (tb2) {
+      const kv = kvPerTok(c.m);
+      tb2.innerHTML = BATCHES.map((B) =>
+        "<tr><td class='num'>" + B + "</td>" +
+        CTXS.map((S) => "<td class='num'>" +
+          ((2 * c.m.N * B) / (2 * c.m.N + B * kv * S)).toFixed(1) + "</td>").join("") +
+        "</tr>").join("");
+    }
+
+    el("capBatch").textContent =
+      "Decode intensity vs batch for " + c.m.name + ". Each curve plateaus at its own ceiling 2N/KV; " +
+      "the ridge line is " + el("sGpu").value + " at " + c.ridge.toFixed(0) +
+      " FLOP/B. A curve that flattens below it can never reach the compute roof, however large the batch.";
+  }
+
+  ["sModel", "sGpu"].forEach((id) => el(id).addEventListener("change", render));
+  ["sTP", "sBatch", "sCtx", "sEff"].forEach((id) => el(id).addEventListener("input", render));
+
+  el("segDtype").addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    wb = +b.dataset.wb;
+    [...el("segDtype").children].forEach((x) =>
+      x.setAttribute("aria-pressed", String(x === b)));
+    render();
+  });
+
+  try {
+    const s = JSON.parse(localStorage.getItem("roof:ctl") || "null");
+    if (s) {
+      if (s.model) el("sModel").value = s.model;
+      if (s.gpu) el("sGpu").value = s.gpu;
+      if (s.tp != null) el("sTP").value = s.tp;
+      if (s.b != null) el("sBatch").value = s.b;
+      if (s.ctx != null) el("sCtx").value = s.ctx;
+    }
+  } catch (e) { /* ignore */ }
+
+  ["sModel", "sGpu", "sTP", "sBatch", "sCtx"].forEach((id) =>
+    el(id).addEventListener("change", () => {
+      try {
+        localStorage.setItem("roof:ctl", JSON.stringify({
+          model: el("sModel").value, gpu: el("sGpu").value,
+          tp: el("sTP").value, b: el("sBatch").value, ctx: el("sCtx").value,
+        }));
+      } catch (e) { /* ignore */ }
+    }));
+
+  render();
+})();
+</script>
+</body>
+</html>
